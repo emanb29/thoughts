@@ -51,12 +51,13 @@ file captures hash immediately so the molecule is self-contained.
 ## Inspect (`t`)
 
 ```sh
-t list                       # newest first, one line per molecule
-t show <id-or-prefix>        # pretty-print frontmatter + body
+t ls                         # newest first, one line per molecule
+t list                       # alias for `ls`
+t ls <prefix>                # filter by ULID prefix (one match or many)
 ```
 
-Any unique ULID prefix works for `t show`; ambiguous matches print the
-candidates.
+For full molecule detail, just `cat $THOUGHTS_DIR/inbox/<ULID>.md` — the
+file format is plain markdown with YAML frontmatter.
 
 ## Triage daemon (`thought-universe-triage`)
 
@@ -109,7 +110,7 @@ Embeddings (when added) run locally via `fastembed-rs` or `candle` — no API.
 | Thread                                                 | Status      |
 |--------------------------------------------------------|-------------|
 | `t add` for text / URL / file                          | done        |
-| `t list` and `t show`                                  | done        |
+| `t ls` / `t list` with optional prefix filter          | done        |
 | Triage daemon (Tier 0)                                 | done        |
 | Tier 1 (Haiku atom extraction)                         | not started |
 | File moves `inbox/` → `pool/molecules/` on `triaged`   | not started |

@@ -156,38 +156,3 @@ pub fn scan_molecules(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-pub fn find_by_prefix(root: &Path, prefix: &str) -> Result<PathBuf> {
-    let mut hits = Vec::new();
-    for dir in molecule_dirs(root) {
-        if !dir.is_dir() {
-            continue;
-        }
-        for entry in std::fs::read_dir(&dir)
-            .with_context(|| format!("reading {}", dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("md") {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            if stem.starts_with(prefix) {
-                hits.push(path);
-            }
-        }
-    }
-    match hits.len() {
-        0 => anyhow::bail!("no molecule matches {prefix:?}"),
-        1 => Ok(hits.pop().unwrap()),
-        n => {
-            let names: Vec<_> = hits
-                .iter()
-                .filter_map(|p| p.file_stem()?.to_str().map(str::to_owned))
-                .collect();
-            anyhow::bail!("{n} molecules match {prefix:?}: {}", names.join(", "));
-        }
-    }
-}

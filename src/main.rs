@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use thoughts::{
-    Molecule, Parsed, blobs_dir, copy_to_blob, find_by_prefix, now_rfc3339_seconds, parse_molecule,
+    Molecule, Parsed, blobs_dir, copy_to_blob, now_rfc3339_seconds, parse_molecule,
     scan_molecules, thoughts_dir, write_molecule,
 };
 use ulid::Ulid;
@@ -34,11 +34,12 @@ enum Cmd {
         note: Option<String>,
     },
     /// List molecules in the thought universe, newest first.
-    List,
-    /// Show a molecule by ID (full ULID or any unique prefix).
-    Show {
-        /// Molecule ID or prefix.
-        id: String,
+    ///
+    /// With a prefix, lists only molecules whose ULID starts with it.
+    #[command(name = "ls", visible_alias = "list")]
+    List {
+        /// Optional ULID prefix to filter by.
+        prefix: Option<String>,
     },
 }
 
@@ -180,13 +181,25 @@ fn preview(parsed: &Parsed) -> String {
     }
 }
 
-fn list() -> Result<()> {
+fn list(prefix: Option<String>) -> Result<()> {
     let root = thoughts_dir();
     let mut paths = scan_molecules(&root)?;
+    if let Some(pfx) = prefix.as_deref() {
+        paths.retain(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem.starts_with(pfx))
+        });
+    }
     paths.reverse();
     if paths.is_empty() {
-        eprintln!("(no molecules in {})", root.display());
-        return Ok(());
+        match prefix {
+            Some(p) => anyhow::bail!("no molecules in {} match {p:?}", root.display()),
+            None => {
+                eprintln!("(no molecules in {})", root.display());
+                return Ok(());
+            }
+        }
     }
     for path in paths {
         let parsed = match parse_molecule(&path) {
@@ -208,50 +221,6 @@ fn list() -> Result<()> {
     Ok(())
 }
 
-fn show(id: String) -> Result<()> {
-    let root = thoughts_dir();
-    let path = find_by_prefix(&root, &id)?;
-    let parsed = parse_molecule(&path)?;
-    println!("Path:           {}", parsed.path.display());
-    println!("ID:             {}", parsed.meta.id);
-    println!("Captured:       {}", parsed.meta.captured_at);
-    println!("Source:         {}", parsed.meta.source);
-    println!("State:          {}", parsed.meta.state);
-    if let Some(ct) = &parsed.meta.content_type {
-        println!("Content-Type:   {ct}");
-    }
-    if let Some(origin) = &parsed.meta.origin {
-        println!("Origin:         {origin}");
-    }
-    if let Some(blob) = &parsed.meta.blob {
-        println!("Blob:           {blob}");
-    }
-    if let Some(name) = &parsed.meta.original_name {
-        println!("Original-Name:  {name}");
-    }
-    if let Some(provider) = &parsed.meta.provider {
-        println!("Provider:       {provider}");
-    }
-    if let Some(attempts) = parsed.meta.attempts {
-        println!("Attempts:       {attempts}");
-    }
-    if let Some(last_at) = &parsed.meta.last_attempt_at {
-        println!("Last-Attempt:   {last_at}");
-    }
-    if let Some(err) = &parsed.meta.last_error {
-        println!("Last-Error:     {err}");
-    }
-    if !parsed.meta.tags.is_empty() {
-        println!("Tags:           {}", parsed.meta.tags.join(", "));
-    }
-    println!();
-    let body = parsed.body.trim();
-    if !body.is_empty() {
-        println!("{body}");
-    }
-    Ok(())
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
@@ -261,7 +230,6 @@ fn main() -> Result<()> {
             origin,
             note,
         } => add(target, source, origin, note),
-        Cmd::List => list(),
-        Cmd::Show { id } => show(id),
+        Cmd::List { prefix } => list(prefix),
     }
 }
