@@ -3,7 +3,7 @@
 A personal "memory pool" for shower-thoughts and ideas. Drop a thought in,
 let an agent figure out what to do with it later.
 
-## Vocabulary
+## Concepts
 
 The whole system is the **thought universe**. The unit of capture is a
 **molecule** — one captured thought as it arrived (a string, a URL, a file).
@@ -15,21 +15,17 @@ into a concept page.
 
 | Path                          | What lives there                                    |
 |-------------------------------|-----------------------------------------------------|
-| `~/src/thoughts/`             | source (this repo)                                  |
-| `~/thoughts/inbox/`           | freshly captured molecules awaiting triage          |
-| `~/thoughts/pool/blobs/`      | content-addressed blob store (`<sha256>` filenames) |
-| `~/thoughts/pool/molecules/`  | (future) triaged molecules                          |
+| `$THOUGHTS_DIR/inbox/`        | freshly captured molecules awaiting triage          |
+| `$THOUGHTS_DIR/blobs/`        | content-addressed blob store (`<sha256>` filenames) |
+| `$THOUGHTS_DIR/molecules/`    | (future) triaged molecules                          |
 
-Override the data root with `$THOUGHTS_DIR`.
+By default, `$THOUGHTS_DIR` is `$HOME/thoughts`
 
 ## Binaries
 
-Two binaries, deliberately asymmetric:
-
 - **`t`** — the capture CLI. Terse on purpose; it's what you reach for to drop
-  a thought into the universe.
-- **`thought-universe-triage`** — the background daemon. Verbose on purpose;
-  it shows up in process lists and systemd units where ambiguity is bad.
+  a thought into your thought universe.
+- **`thought-universe-triage`** — the background daemon. Runs periodically to triage your inbox.
 
 Build with `cargo build --release`; binaries land in `target/release/`.
 
@@ -44,7 +40,7 @@ t add --source file ./paper.pdf --note "section 3 is the interesting bit"
 echo "from a pipe" | t add                    # stdin if no positional
 ```
 
-Every capture writes a ULID-named markdown file with YAML frontmatter to
+Every capture writes a [ULID](https://github.com/ulid/spec)-named markdown file with YAML frontmatter to
 `$THOUGHTS_DIR/inbox/<ULID>.md`. URL fetching is **deferred to the daemon**;
 file captures hash immediately so the molecule is self-contained.
 
@@ -81,9 +77,6 @@ thought-universe-triage --interval 30 --max-backoff 1800 --fetch-timeout 60
 | `triaged`     | fetch + mechanical processing succeeded                                                                            |
 | `needs_auth`  | gated by credentials; tagged with `provider:` so refreshing one cred set unblocks every molecule for that provider |
 | `dead`        | 404 / DNS / definitively gone — no more retries                                                                    |
-
-Backoff for transient failures is exponential (`60s * 2^attempts`, capped at
-`--max-backoff`).
 
 ### Fetcher dispatch (current + planned)
 
