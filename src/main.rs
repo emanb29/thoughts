@@ -1,9 +1,10 @@
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use ulid::Ulid;
@@ -19,14 +20,17 @@ struct Cli {
 enum Cmd {
     /// Capture a new molecule into the inbox.
     Add {
-        /// Thought text. If omitted, read from stdin.
-        text: Option<String>,
-        /// Where the thought came from.
-        #[arg(long, value_enum, default_value_t = Source::Manual)]
-        source: Source,
-        /// Optional origin (URL, file path, voice-note path, etc.).
+        /// Thought text, URL, or (with --source file) a file path. If omitted, read from stdin.
+        target: Option<String>,
+        /// Where the thought came from. Auto-detected as `url` for http(s) targets; otherwise `manual`.
+        #[arg(long, value_enum)]
+        source: Option<Source>,
+        /// Optional origin override (URL, file path, voice-note path, etc.).
         #[arg(long)]
         origin: Option<String>,
+        /// Optional commentary stored as the molecule body for url/file captures.
+        #[arg(long)]
+        note: Option<String>,
     },
 }
 
@@ -50,6 +54,10 @@ struct Molecule<'a> {
     content_type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_name: Option<&'a str>,
     tags: [&'static str; 0],
 }
 
@@ -62,19 +70,85 @@ fn thoughts_dir() -> PathBuf {
         })
 }
 
-fn add(text: Option<String>, source: Source, origin: Option<String>) -> Result<()> {
-    let body = match text {
+fn is_url(s: &str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+fn read_stdin() -> Result<String> {
+    let mut buf = String::new();
+    io::stdin()
+        .read_to_string(&mut buf)
+        .context("reading thought from stdin")?;
+    Ok(buf)
+}
+
+fn hash_and_store(src: &Path, blobs_dir: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(src)
+        .with_context(|| format!("opening {}", src.display()))?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher).with_context(|| format!("hashing {}", src.display()))?;
+    let digest = hex::encode(hasher.finalize());
+
+    std::fs::create_dir_all(blobs_dir)
+        .with_context(|| format!("creating {}", blobs_dir.display()))?;
+    let dest = blobs_dir.join(&digest);
+    if !dest.exists() {
+        std::fs::copy(src, &dest)
+            .with_context(|| format!("copying {} -> {}", src.display(), dest.display()))?;
+    }
+    Ok(digest)
+}
+
+fn add(
+    target: Option<String>,
+    source: Option<Source>,
+    origin: Option<String>,
+    note: Option<String>,
+) -> Result<()> {
+    let target = match target {
         Some(s) => s,
-        None => {
-            let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .context("reading thought from stdin")?;
-            buf
-        }
+        None => read_stdin()?,
     };
-    let body = body.trim();
-    anyhow::ensure!(!body.is_empty(), "refusing to capture empty thought");
+    let target = target.trim().to_string();
+    anyhow::ensure!(!target.is_empty(), "refusing to capture empty thought");
+
+    let source = source.unwrap_or_else(|| {
+        if is_url(&target) {
+            Source::Url
+        } else {
+            Source::Manual
+        }
+    });
+
+    let root = thoughts_dir();
+    let blobs_dir = root.join("pool").join("blobs");
+
+    let (body, origin, blob, original_name) = match source {
+        Source::File => {
+            let path = Path::new(&target);
+            anyhow::ensure!(
+                path.is_file(),
+                "--source file expects an existing file path, got: {}",
+                target
+            );
+            let abs = std::fs::canonicalize(path)
+                .with_context(|| format!("resolving {}", path.display()))?;
+            let digest = hash_and_store(&abs, &blobs_dir)?;
+            let name = abs
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned);
+            let body = note.unwrap_or_default();
+            let origin = origin.or_else(|| abs.to_str().map(str::to_owned));
+            (body, origin, Some(digest), name)
+        }
+        Source::Url => {
+            let body = note.unwrap_or_else(|| target.clone());
+            let origin = origin.or_else(|| Some(target.clone()));
+            (body, origin, None, None)
+        }
+        _ => (note.unwrap_or(target), origin, None, None),
+    };
 
     let now = OffsetDateTime::now_utc()
         .replace_nanosecond(0)
@@ -89,11 +163,13 @@ fn add(text: Option<String>, source: Source, origin: Option<String>) -> Result<(
         state: "raw",
         content_type: "text",
         origin: origin.as_deref(),
+        blob: blob.as_deref(),
+        original_name: original_name.as_deref(),
         tags: [],
     };
     let frontmatter = serde_yaml::to_string(&molecule).context("serializing frontmatter")?;
 
-    let inbox = thoughts_dir().join("inbox");
+    let inbox = root.join("inbox");
     std::fs::create_dir_all(&inbox)
         .with_context(|| format!("creating {}", inbox.display()))?;
     let path = inbox.join(format!("{id}.md"));
@@ -107,6 +183,11 @@ fn add(text: Option<String>, source: Source, origin: Option<String>) -> Result<(
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Add { text, source, origin } => add(text, source, origin),
+        Cmd::Add {
+            target,
+            source,
+            origin,
+            note,
+        } => add(target, source, origin, note),
     }
 }

@@ -14,3 +14,5 @@ serde_yaml = "0.9"
 time = { version = "0.3", features = ["formatting"] }
 ulid = "1"
 anyhow = "1"
+sha2 = "0.10"
+hex = "0.4"
