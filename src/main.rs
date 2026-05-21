@@ -76,7 +76,9 @@ fn add(text: Option<String>, source: Source, origin: Option<String>) -> Result<(
     let body = body.trim();
     anyhow::ensure!(!body.is_empty(), "refusing to capture empty thought");
 
-    let now = OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .context("truncating captured_at to seconds")?;
     let id = Ulid::new().to_string();
     let captured_at = now.format(&Rfc3339).context("formatting captured_at")?;
 
