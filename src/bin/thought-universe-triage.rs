@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use eyre::{Context, Result};
 use clap::Parser;
 use reqwest::{StatusCode, redirect::Policy};
 use thoughts::{
@@ -44,6 +44,7 @@ struct Ctx {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    color_eyre::install()?;
     let cli = Cli::parse();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(cli.fetch_timeout))

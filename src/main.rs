@@ -1,7 +1,7 @@
 use std::io::{self, Read};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use eyre::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use thoughts::{
@@ -90,7 +90,7 @@ fn add(
         None => read_stdin()?,
     };
     let target = target.trim().to_string();
-    anyhow::ensure!(!target.is_empty(), "refusing to capture empty thought");
+    eyre::ensure!(!target.is_empty(), "refusing to capture empty thought");
 
     let source = source.unwrap_or_else(|| {
         if is_url(&target) {
@@ -106,7 +106,7 @@ fn add(
     let (body, origin, blob, original_name) = match source {
         Source::File => {
             let path = Path::new(&target);
-            anyhow::ensure!(
+            eyre::ensure!(
                 path.is_file(),
                 "--source file expects an existing file path, got: {}",
                 target
@@ -194,7 +194,7 @@ fn list(prefix: Option<String>) -> Result<()> {
     paths.reverse();
     if paths.is_empty() {
         match prefix {
-            Some(p) => anyhow::bail!("no molecules in {} match {p:?}", root.display()),
+            Some(p) => eyre::bail!("no molecules in {} match {p:?}", root.display()),
             None => {
                 eprintln!("(no molecules in {})", root.display());
                 return Ok(());
@@ -222,6 +222,7 @@ fn list(prefix: Option<String>) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    color_eyre::install()?;
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Add {

@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use eyre::{Context, Result};
 use gray_matter::Matter;
 use gray_matter::engine::YAML;
 use serde::{Deserialize, Serialize};
@@ -109,7 +109,7 @@ pub fn parse_molecule(path: &Path) -> Result<Parsed> {
     let parsed = matter.parse(&raw);
     let fm = parsed
         .data
-        .ok_or_else(|| anyhow::anyhow!("no frontmatter in {}", path.display()))?;
+        .ok_or_else(|| eyre::eyre!("no frontmatter in {}", path.display()))?;
     let meta: Molecule = fm
         .deserialize()
         .with_context(|| format!("deserializing frontmatter in {}", path.display()))?;
