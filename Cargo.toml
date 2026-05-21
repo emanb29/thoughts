@@ -12,8 +12,8 @@ name = "t"
 path = "src/main.rs"
 
 [[bin]]
-name = "triage"
-path = "src/bin/triage.rs"
+name = "thought-universe-triage"
+path = "src/bin/thought-universe-triage.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

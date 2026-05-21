@@ -13,7 +13,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::time::{MissedTickBehavior, interval};
 
 #[derive(Parser)]
-#[command(name = "triage", about = "Thought-universe triage daemon", version)]
+#[command(name = "thought-universe-triage", about = "Thought-universe triage daemon", version)]
 struct Cli {
     /// Run a single tick and exit instead of looping forever.
     #[arg(long)]
@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(cli.fetch_timeout))
         .redirect(Policy::limited(5))
-        .user_agent(concat!("thoughts-triage/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("thought-universe-triage/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("building reqwest client")?;
 
