@@ -52,11 +52,11 @@ pub fn thoughts_dir() -> PathBuf {
 }
 
 pub fn molecule_dirs(root: &Path) -> Vec<PathBuf> {
-    vec![root.join("inbox"), root.join("pool").join("molecules")]
+    vec![root.join("inbox"), root.join("universe").join("molecules")]
 }
 
 pub fn blobs_dir(root: &Path) -> PathBuf {
-    root.join("pool").join("blobs")
+    root.join("universe").join("blobs")
 }
 
 pub fn now_rfc3339_seconds() -> Result<String> {

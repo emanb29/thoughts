@@ -15,9 +15,9 @@ into a concept page.
 
 | Path                          | What lives there                                    |
 |-------------------------------|-----------------------------------------------------|
-| `$THOUGHTS_DIR/inbox/`        | freshly captured molecules awaiting triage          |
-| `$THOUGHTS_DIR/blobs/`        | content-addressed blob store (`<sha256>` filenames) |
-| `$THOUGHTS_DIR/molecules/`    | (future) triaged molecules                          |
+| `$THOUGHTS_DIR/inbox/`              | freshly captured molecules awaiting triage          |
+| `$THOUGHTS_DIR/universe/blobs/`     | content-addressed blob store (`<sha256>` filenames) |
+| `$THOUGHTS_DIR/universe/molecules/` | (future) triaged molecules                          |
 
 By default, `$THOUGHTS_DIR` is `$HOME/thoughts`
 
