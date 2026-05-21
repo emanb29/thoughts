@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use serde::Serialize;
+use gray_matter::Matter;
+use gray_matter::engine::YAML;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -31,6 +33,13 @@ enum Cmd {
         /// Optional commentary stored as the molecule body for url/file captures.
         #[arg(long)]
         note: Option<String>,
+    },
+    /// List molecules in the thought universe, newest first.
+    List,
+    /// Show a molecule by ID (full ULID or any unique prefix).
+    Show {
+        /// Molecule ID or prefix.
+        id: String,
     },
 }
 
@@ -61,6 +70,24 @@ struct Molecule<'a> {
     tags: [&'static str; 0],
 }
 
+#[derive(Deserialize)]
+struct MoleculeMeta {
+    id: String,
+    captured_at: String,
+    source: String,
+    state: String,
+    #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    blob: Option<String>,
+    #[serde(default)]
+    original_name: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
 fn thoughts_dir() -> PathBuf {
     std::env::var_os("THOUGHTS_DIR")
         .map(PathBuf::from)
@@ -68,6 +95,10 @@ fn thoughts_dir() -> PathBuf {
             let home = std::env::var_os("HOME").expect("HOME not set");
             PathBuf::from(home).join("thoughts")
         })
+}
+
+fn molecule_dirs(root: &Path) -> Vec<PathBuf> {
+    vec![root.join("inbox"), root.join("pool").join("molecules")]
 }
 
 fn is_url(s: &str) -> bool {
@@ -180,6 +211,171 @@ fn add(
     Ok(())
 }
 
+struct Parsed {
+    meta: MoleculeMeta,
+    body: String,
+    path: PathBuf,
+}
+
+fn parse_molecule(path: &Path) -> Result<Parsed> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let matter = Matter::<YAML>::new();
+    let parsed = matter.parse(&raw);
+    let fm = parsed
+        .data
+        .ok_or_else(|| anyhow::anyhow!("no frontmatter in {}", path.display()))?;
+    let meta: MoleculeMeta = fm
+        .deserialize()
+        .with_context(|| format!("deserializing frontmatter in {}", path.display()))?;
+    Ok(Parsed {
+        meta,
+        body: parsed.content,
+        path: path.to_path_buf(),
+    })
+}
+
+fn scan_molecules(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for dir in molecule_dirs(root) {
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("reading {}", dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("md") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out.reverse();
+    Ok(out)
+}
+
+fn preview(parsed: &Parsed) -> String {
+    let pick = match parsed.meta.source.as_str() {
+        "url" => parsed.meta.origin.clone().unwrap_or_default(),
+        "file" => {
+            let name = parsed.meta.original_name.as_deref().unwrap_or("?");
+            let short = parsed
+                .meta
+                .blob
+                .as_deref()
+                .map(|s| &s[..s.len().min(8)])
+                .unwrap_or("");
+            format!("{name} [{short}]")
+        }
+        _ => parsed.body.lines().next().unwrap_or("").to_string(),
+    };
+    let pick = pick.trim();
+    let max = 60;
+    if pick.chars().count() > max {
+        let truncated: String = pick.chars().take(max - 1).collect();
+        format!("{truncated}…")
+    } else {
+        pick.to_string()
+    }
+}
+
+fn list() -> Result<()> {
+    let root = thoughts_dir();
+    let paths = scan_molecules(&root)?;
+    if paths.is_empty() {
+        eprintln!("(no molecules in {})", root.display());
+        return Ok(());
+    }
+    for path in paths {
+        let parsed = match parse_molecule(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("skip {}: {e:#}", path.display());
+                continue;
+            }
+        };
+        println!(
+            "{}  {}  {:<8} {:<10} {}",
+            parsed.meta.id,
+            parsed.meta.captured_at,
+            parsed.meta.source,
+            parsed.meta.state,
+            preview(&parsed),
+        );
+    }
+    Ok(())
+}
+
+fn find_by_prefix(root: &Path, prefix: &str) -> Result<PathBuf> {
+    let mut hits = Vec::new();
+    for dir in molecule_dirs(root) {
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("reading {}", dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if stem.starts_with(prefix) {
+                hits.push(path);
+            }
+        }
+    }
+    match hits.len() {
+        0 => anyhow::bail!("no molecule matches {prefix:?}"),
+        1 => Ok(hits.pop().unwrap()),
+        n => {
+            let names: Vec<_> = hits
+                .iter()
+                .filter_map(|p| p.file_stem()?.to_str().map(str::to_owned))
+                .collect();
+            anyhow::bail!("{n} molecules match {prefix:?}: {}", names.join(", "));
+        }
+    }
+}
+
+fn show(id: String) -> Result<()> {
+    let root = thoughts_dir();
+    let path = find_by_prefix(&root, &id)?;
+    let parsed = parse_molecule(&path)?;
+    println!("Path:          {}", parsed.path.display());
+    println!("ID:            {}", parsed.meta.id);
+    println!("Captured:      {}", parsed.meta.captured_at);
+    println!("Source:        {}", parsed.meta.source);
+    println!("State:         {}", parsed.meta.state);
+    if let Some(ct) = &parsed.meta.content_type {
+        println!("Content-Type:  {ct}");
+    }
+    if let Some(origin) = &parsed.meta.origin {
+        println!("Origin:        {origin}");
+    }
+    if let Some(blob) = &parsed.meta.blob {
+        println!("Blob:          {blob}");
+    }
+    if let Some(name) = &parsed.meta.original_name {
+        println!("Original-Name: {name}");
+    }
+    if !parsed.meta.tags.is_empty() {
+        println!("Tags:          {}", parsed.meta.tags.join(", "));
+    }
+    println!();
+    let body = parsed.body.trim();
+    if !body.is_empty() {
+        println!("{body}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
@@ -189,5 +385,7 @@ fn main() -> Result<()> {
             origin,
             note,
         } => add(target, source, origin, note),
+        Cmd::List => list(),
+        Cmd::Show { id } => show(id),
     }
 }
