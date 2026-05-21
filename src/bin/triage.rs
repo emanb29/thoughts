@@ -13,7 +13,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::time::{MissedTickBehavior, interval};
 
 #[derive(Parser)]
-#[command(name = "td", about = "Thought-universe triage daemon", version)]
+#[command(name = "triage", about = "Thought-universe triage daemon", version)]
 struct Cli {
     /// Run a single tick and exit instead of looping forever.
     #[arg(long)]
@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(cli.fetch_timeout))
         .redirect(Policy::limited(5))
-        .user_agent(concat!("thoughts-td/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("thoughts-triage/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("building reqwest client")?;
 
@@ -64,7 +64,7 @@ async fn main() -> Result<()> {
     let mut ticker = interval(Duration::from_secs(cli.interval));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     eprintln!(
-        "td: polling every {}s (THOUGHTS_DIR={})",
+        "triage: polling every {}s (THOUGHTS_DIR={})",
         cli.interval,
         thoughts_dir().display()
     );
@@ -73,11 +73,11 @@ async fn main() -> Result<()> {
         tokio::select! {
             _ = ticker.tick() => {
                 if let Err(e) = tick(&ctx).await {
-                    eprintln!("td: tick error: {e:#}");
+                    eprintln!("triage: tick error: {e:#}");
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                eprintln!("td: shutdown");
+                eprintln!("triage: shutdown");
                 return Ok(());
             }
         }
@@ -93,7 +93,7 @@ async fn tick(ctx: &Ctx) -> Result<()> {
         let parsed = match parse_molecule(&path) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("td: skip {}: {e:#}", path.display());
+                eprintln!("triage: skip {}: {e:#}", path.display());
                 continue;
             }
         };
@@ -108,7 +108,7 @@ async fn tick(ctx: &Ctx) -> Result<()> {
         acted += 1;
     }
     if acted > 0 {
-        eprintln!("td: tick acted on {acted} molecule(s)");
+        eprintln!("triage: tick acted on {acted} molecule(s)");
     }
     Ok(())
 }
@@ -253,6 +253,6 @@ fn apply(path: &Path, mut meta: Molecule, body: String, outcome: Outcome) -> Res
         }
     }
     write_molecule(path, &meta, &body)?;
-    eprintln!("td: {} -> {}", meta.id, meta.state);
+    eprintln!("triage: {} -> {}", meta.id, meta.state);
     Ok(())
 }
