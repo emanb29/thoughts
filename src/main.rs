@@ -1,14 +1,13 @@
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use gray_matter::Matter;
-use gray_matter::engine::YAML;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
+use serde::Serialize;
+use thoughts::{
+    Molecule, Parsed, blobs_dir, copy_to_blob, find_by_prefix, now_rfc3339_seconds, parse_molecule,
+    scan_molecules, thoughts_dir, write_molecule,
+};
 use ulid::Ulid;
 
 #[derive(Parser)]
@@ -54,51 +53,17 @@ enum Source {
     Agent,
 }
 
-#[derive(Serialize)]
-struct Molecule<'a> {
-    id: &'a str,
-    captured_at: &'a str,
-    source: Source,
-    state: &'static str,
-    content_type: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    origin: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    blob: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    original_name: Option<&'a str>,
-    tags: [&'static str; 0],
-}
-
-#[derive(Deserialize)]
-struct MoleculeMeta {
-    id: String,
-    captured_at: String,
-    source: String,
-    state: String,
-    #[serde(default)]
-    content_type: Option<String>,
-    #[serde(default)]
-    origin: Option<String>,
-    #[serde(default)]
-    blob: Option<String>,
-    #[serde(default)]
-    original_name: Option<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-}
-
-fn thoughts_dir() -> PathBuf {
-    std::env::var_os("THOUGHTS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").expect("HOME not set");
-            PathBuf::from(home).join("thoughts")
-        })
-}
-
-fn molecule_dirs(root: &Path) -> Vec<PathBuf> {
-    vec![root.join("inbox"), root.join("pool").join("molecules")]
+impl Source {
+    fn as_str(self) -> &'static str {
+        match self {
+            Source::Manual => "manual",
+            Source::Clipboard => "clipboard",
+            Source::Voice => "voice",
+            Source::Url => "url",
+            Source::File => "file",
+            Source::Agent => "agent",
+        }
+    }
 }
 
 fn is_url(s: &str) -> bool {
@@ -111,23 +76,6 @@ fn read_stdin() -> Result<String> {
         .read_to_string(&mut buf)
         .context("reading thought from stdin")?;
     Ok(buf)
-}
-
-fn hash_and_store(src: &Path, blobs_dir: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(src)
-        .with_context(|| format!("opening {}", src.display()))?;
-    let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).with_context(|| format!("hashing {}", src.display()))?;
-    let digest = hex::encode(hasher.finalize());
-
-    std::fs::create_dir_all(blobs_dir)
-        .with_context(|| format!("creating {}", blobs_dir.display()))?;
-    let dest = blobs_dir.join(&digest);
-    if !dest.exists() {
-        std::fs::copy(src, &dest)
-            .with_context(|| format!("copying {} -> {}", src.display(), dest.display()))?;
-    }
-    Ok(digest)
 }
 
 fn add(
@@ -152,7 +100,7 @@ fn add(
     });
 
     let root = thoughts_dir();
-    let blobs_dir = root.join("pool").join("blobs");
+    let blobs = blobs_dir(&root);
 
     let (body, origin, blob, original_name) = match source {
         Source::File => {
@@ -164,7 +112,7 @@ fn add(
             );
             let abs = std::fs::canonicalize(path)
                 .with_context(|| format!("resolving {}", path.display()))?;
-            let digest = hash_and_store(&abs, &blobs_dir)?;
+            let digest = copy_to_blob(&blobs, &abs)?;
             let name = abs
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -181,79 +129,30 @@ fn add(
         _ => (note.unwrap_or(target), origin, None, None),
     };
 
-    let now = OffsetDateTime::now_utc()
-        .replace_nanosecond(0)
-        .context("truncating captured_at to seconds")?;
     let id = Ulid::new().to_string();
-    let captured_at = now.format(&Rfc3339).context("formatting captured_at")?;
+    let captured_at = now_rfc3339_seconds()?;
 
     let molecule = Molecule {
-        id: &id,
-        captured_at: &captured_at,
-        source,
-        state: "raw",
-        content_type: "text",
-        origin: origin.as_deref(),
-        blob: blob.as_deref(),
-        original_name: original_name.as_deref(),
-        tags: [],
+        id: id.clone(),
+        captured_at,
+        source: source.as_str().to_string(),
+        state: "raw".to_string(),
+        content_type: Some("text".to_string()),
+        origin,
+        blob,
+        original_name,
+        tags: Vec::new(),
+        provider: None,
+        attempts: None,
+        last_error: None,
+        last_attempt_at: None,
     };
-    let frontmatter = serde_yaml::to_string(&molecule).context("serializing frontmatter")?;
 
     let inbox = root.join("inbox");
-    std::fs::create_dir_all(&inbox)
-        .with_context(|| format!("creating {}", inbox.display()))?;
     let path = inbox.join(format!("{id}.md"));
-    let contents = format!("---\n{frontmatter}---\n\n{body}\n");
-    std::fs::write(&path, contents).with_context(|| format!("writing {}", path.display()))?;
-
+    write_molecule(&path, &molecule, &body)?;
     println!("{}", path.display());
     Ok(())
-}
-
-struct Parsed {
-    meta: MoleculeMeta,
-    body: String,
-    path: PathBuf,
-}
-
-fn parse_molecule(path: &Path) -> Result<Parsed> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?;
-    let matter = Matter::<YAML>::new();
-    let parsed = matter.parse(&raw);
-    let fm = parsed
-        .data
-        .ok_or_else(|| anyhow::anyhow!("no frontmatter in {}", path.display()))?;
-    let meta: MoleculeMeta = fm
-        .deserialize()
-        .with_context(|| format!("deserializing frontmatter in {}", path.display()))?;
-    Ok(Parsed {
-        meta,
-        body: parsed.content,
-        path: path.to_path_buf(),
-    })
-}
-
-fn scan_molecules(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    for dir in molecule_dirs(root) {
-        if !dir.is_dir() {
-            continue;
-        }
-        for entry in std::fs::read_dir(&dir)
-            .with_context(|| format!("reading {}", dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("md") {
-                out.push(path);
-            }
-        }
-    }
-    out.sort();
-    out.reverse();
-    Ok(out)
 }
 
 fn preview(parsed: &Parsed) -> String {
@@ -283,7 +182,8 @@ fn preview(parsed: &Parsed) -> String {
 
 fn list() -> Result<()> {
     let root = thoughts_dir();
-    let paths = scan_molecules(&root)?;
+    let mut paths = scan_molecules(&root)?;
+    paths.reverse();
     if paths.is_empty() {
         eprintln!("(no molecules in {})", root.display());
         return Ok(());
@@ -308,65 +208,41 @@ fn list() -> Result<()> {
     Ok(())
 }
 
-fn find_by_prefix(root: &Path, prefix: &str) -> Result<PathBuf> {
-    let mut hits = Vec::new();
-    for dir in molecule_dirs(root) {
-        if !dir.is_dir() {
-            continue;
-        }
-        for entry in std::fs::read_dir(&dir)
-            .with_context(|| format!("reading {}", dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("md") {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            if stem.starts_with(prefix) {
-                hits.push(path);
-            }
-        }
-    }
-    match hits.len() {
-        0 => anyhow::bail!("no molecule matches {prefix:?}"),
-        1 => Ok(hits.pop().unwrap()),
-        n => {
-            let names: Vec<_> = hits
-                .iter()
-                .filter_map(|p| p.file_stem()?.to_str().map(str::to_owned))
-                .collect();
-            anyhow::bail!("{n} molecules match {prefix:?}: {}", names.join(", "));
-        }
-    }
-}
-
 fn show(id: String) -> Result<()> {
     let root = thoughts_dir();
     let path = find_by_prefix(&root, &id)?;
     let parsed = parse_molecule(&path)?;
-    println!("Path:          {}", parsed.path.display());
-    println!("ID:            {}", parsed.meta.id);
-    println!("Captured:      {}", parsed.meta.captured_at);
-    println!("Source:        {}", parsed.meta.source);
-    println!("State:         {}", parsed.meta.state);
+    println!("Path:           {}", parsed.path.display());
+    println!("ID:             {}", parsed.meta.id);
+    println!("Captured:       {}", parsed.meta.captured_at);
+    println!("Source:         {}", parsed.meta.source);
+    println!("State:          {}", parsed.meta.state);
     if let Some(ct) = &parsed.meta.content_type {
-        println!("Content-Type:  {ct}");
+        println!("Content-Type:   {ct}");
     }
     if let Some(origin) = &parsed.meta.origin {
-        println!("Origin:        {origin}");
+        println!("Origin:         {origin}");
     }
     if let Some(blob) = &parsed.meta.blob {
-        println!("Blob:          {blob}");
+        println!("Blob:           {blob}");
     }
     if let Some(name) = &parsed.meta.original_name {
-        println!("Original-Name: {name}");
+        println!("Original-Name:  {name}");
+    }
+    if let Some(provider) = &parsed.meta.provider {
+        println!("Provider:       {provider}");
+    }
+    if let Some(attempts) = parsed.meta.attempts {
+        println!("Attempts:       {attempts}");
+    }
+    if let Some(last_at) = &parsed.meta.last_attempt_at {
+        println!("Last-Attempt:   {last_at}");
+    }
+    if let Some(err) = &parsed.meta.last_error {
+        println!("Last-Error:     {err}");
     }
     if !parsed.meta.tags.is_empty() {
-        println!("Tags:          {}", parsed.meta.tags.join(", "));
+        println!("Tags:           {}", parsed.meta.tags.join(", "));
     }
     println!();
     let body = parsed.body.trim();
