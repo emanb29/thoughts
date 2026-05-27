@@ -492,6 +492,9 @@ impl Extraction {
         if !self.labels.is_empty() {
             out.push_str(&format!("**Labels:** {}\n", self.labels.join(", ")));
         }
+        if let Some(t) = &self.thumbnail {
+            out.push_str(&format!("**Thumbnail:** {t}\n"));
+        }
         if let Some(m) = &self.metrics
             && let Some(s) = fmt_metrics(m)
         {

@@ -5,8 +5,9 @@ use clap::Parser;
 use eyre::{Context, Result};
 use reqwest::{StatusCode, redirect::Policy};
 use thoughts::{
-    Author, Comment, ContentType, Extraction, Molecule, blobs_dir, now_rfc3339_seconds,
-    parse_molecule, scan_molecules, store_extraction, thoughts_dir, write_molecule,
+    Attachment, AttachmentKind, Author, Comment, ContentType, Extraction, Molecule, blobs_dir,
+    hash_bytes, now_rfc3339_seconds, parse_molecule, scan_molecules, store_blob, store_extraction,
+    thoughts_dir, write_molecule,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -906,7 +907,23 @@ async fn fetch_ytdlp(ctx: &Ctx, url: &str, blobs: &Path, provider: &'static str)
         }
     };
 
-    let extraction = ytdlp_json_to_extraction(url, provider, raw);
+    let mut extraction = ytdlp_json_to_extraction(url, provider, raw);
+
+    // Best-effort caption fetch. Failures are non-fatal -- molecule still
+    // triages with metadata only.
+    if let Some((lang, transcript)) = fetch_ytdlp_captions(ctx, &extraction).await {
+        extraction.language = extraction.language.or(Some(lang));
+        extraction.transcript = Some(transcript);
+    }
+
+    // Best-effort thumbnail fetch, subject to MAX_MEDIA_BYTES. Spotify is
+    // metadata-only by design (DRM); we still grab the cover art since it's
+    // just an image.
+    if let Some((digest, att)) = fetch_ytdlp_thumbnail(ctx, &extraction, blobs).await {
+        extraction.thumbnail = Some(digest);
+        extraction.attached.push(att);
+    }
+
     match store_extraction(blobs, &extraction) {
         Ok((md, json)) => Outcome::Triaged {
             blob: Some(md),
@@ -1123,4 +1140,191 @@ fn parse_ytdlp_upload_date(s: &str) -> Option<String> {
     let date = time::Date::from_calendar_date(y, month, d).ok()?;
     let dt = date.with_hms(0, 0, 0).ok()?.assume_utc();
     dt.format(&Rfc3339).ok()
+}
+
+// ---------------------------------------------------------------------------
+// yt-dlp captions + thumbnail downloads
+// ---------------------------------------------------------------------------
+
+/// Try to fetch and inline a caption track for this extraction. Returns
+/// `(language_code, plain_text_transcript)` when a usable track was
+/// downloaded and parsed. Failures (no captions available, network
+/// errors, parse errors) are silent -- the extraction still ships with
+/// metadata only.
+///
+/// Track-picking priority:
+///   1. Manual subtitles ("subtitles") in en, en-US, en-GB, en-orig
+///   2. Auto-generated captions ("automatic_captions") in the same
+///   3. Any language manual track
+///   4. Any language auto track
+///
+/// Within a chosen track we prefer `vtt` format -- it's the most
+/// reliable text-only output yt-dlp exposes. Other formats (json3,
+/// srv*, ttml) are skipped.
+async fn fetch_ytdlp_captions(ctx: &Ctx, extraction: &Extraction) -> Option<(String, String)> {
+    let raw = extraction.raw.as_ref()?;
+    let manual = raw.get("subtitles");
+    let auto = raw.get("automatic_captions");
+
+    let preferred_langs = ["en", "en-US", "en-GB", "en-orig"];
+    let (lang, url) = pick_caption_track(manual, &preferred_langs)
+        .or_else(|| pick_caption_track(auto, &preferred_langs))
+        .or_else(|| pick_caption_any(manual))
+        .or_else(|| pick_caption_any(auto))?;
+
+    let resp = ctx.client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    let text = vtt_to_plain_text(&body);
+    if text.is_empty() {
+        return None;
+    }
+    // Trim language to ISO 639-1 prefix where possible ("en-US" -> "en").
+    let lang_short = lang
+        .split('-')
+        .next()
+        .unwrap_or(&lang)
+        .to_string();
+    Some((lang_short, text))
+}
+
+fn pick_caption_track(
+    map: Option<&serde_json::Value>,
+    langs: &[&str],
+) -> Option<(String, String)> {
+    let map = map?.as_object()?;
+    for lang in langs {
+        if let Some(tracks) = map.get(*lang).and_then(|v| v.as_array())
+            && let Some(url) = pick_vtt_url(tracks)
+        {
+            return Some(((*lang).to_string(), url));
+        }
+    }
+    None
+}
+
+fn pick_caption_any(map: Option<&serde_json::Value>) -> Option<(String, String)> {
+    let map = map?.as_object()?;
+    for (lang, tracks) in map {
+        if let Some(arr) = tracks.as_array()
+            && let Some(url) = pick_vtt_url(arr)
+        {
+            return Some((lang.clone(), url));
+        }
+    }
+    None
+}
+
+fn pick_vtt_url(tracks: &[serde_json::Value]) -> Option<String> {
+    tracks.iter().find_map(|t| {
+        let ext = t.get("ext").and_then(|v| v.as_str())?;
+        if ext == "vtt" {
+            t.get("url").and_then(|v| v.as_str()).map(String::from)
+        } else {
+            None
+        }
+    })
+}
+
+/// Convert a VTT subtitle file to plain text. Strips the WEBVTT header,
+/// timestamp lines, cue numbers, and inline VTT tags (<00:00:01.000>,
+/// <c>...</c>, etc.). Consecutive duplicate lines are deduped because
+/// YouTube auto-captions roll the same phrase across overlapping cues.
+fn vtt_to_plain_text(vtt: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut last = String::new();
+    for line in vtt.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "WEBVTT" {
+            continue;
+        }
+        if line.starts_with("Kind:")
+            || line.starts_with("Language:")
+            || line.starts_with("NOTE")
+        {
+            continue;
+        }
+        if line.contains("-->") {
+            continue;
+        }
+        if line.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let cleaned = strip_vtt_tags(line);
+        if cleaned.is_empty() || cleaned == last {
+            continue;
+        }
+        out.push(cleaned.clone());
+        last = cleaned;
+    }
+    out.join(" ")
+}
+
+fn strip_vtt_tags(line: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in line.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Try to download the extraction's thumbnail and store it as a blob.
+/// Returns `(blob_sha, Attachment)` when the fetch succeeds and the
+/// payload fits under `Extraction::MAX_MEDIA_BYTES`. Oversized,
+/// missing, or failing thumbnails are silently skipped -- a missing
+/// thumbnail is never the difference between triaged and unavailable.
+async fn fetch_ytdlp_thumbnail(
+    ctx: &Ctx,
+    extraction: &Extraction,
+    blobs: &Path,
+) -> Option<(String, Attachment)> {
+    let raw = extraction.raw.as_ref()?;
+    let url = raw.get("thumbnail").and_then(|v| v.as_str())?;
+    if url.is_empty() {
+        return None;
+    }
+    let resp = ctx.client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+        .unwrap_or_else(|| "image/jpeg".to_string());
+    // Honor server-declared length when present.
+    if let Some(len) = resp.content_length()
+        && len > Extraction::MAX_MEDIA_BYTES
+    {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if (bytes.len() as u64) > Extraction::MAX_MEDIA_BYTES {
+        return None;
+    }
+    let blob_bytes: Vec<u8> = bytes.to_vec();
+    let digest = hash_bytes(&blob_bytes);
+    if store_blob(blobs, &digest, &blob_bytes).is_err() {
+        return None;
+    }
+    let att = Attachment {
+        kind: AttachmentKind::Image,
+        blob: digest.clone(),
+        bytes: blob_bytes.len() as u64,
+        mime,
+        is_thumbnail: true,
+    };
+    Some((digest, att))
 }
