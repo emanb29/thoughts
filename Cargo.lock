@@ -1261,6 +1261,7 @@ dependencies = [
  "hex",
  "reqwest",
  "serde",
+ "serde_json",
  "serde_yaml",
  "sha2",
  "time",

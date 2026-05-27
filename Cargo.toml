@@ -19,6 +19,7 @@ path = "src/bin/thought-universe-triage.rs"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
+serde_json = "1"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 ulid = "1"
 eyre = "0.6"
