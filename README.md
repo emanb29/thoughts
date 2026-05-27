@@ -88,13 +88,29 @@ exhausted a real retry budget.
 
 ### Fetcher dispatch (current + planned)
 
-- [Jina Reader](https://jina.ai/reader/) — current default for URL molecules.
-  Returns LLM-ready markdown (title, source URL, published time, extracted
-  body). Anonymous first; falls back to the API key on rate-limit (429) or
-  payment (402) responses to preserve the key's token quota.
+- **[gh CLI](https://cli.github.com/)** for `github.com/<owner>/<repo>/(issues|pull)/<N>`.
+  Uses your local `gh auth login`, so private repos work transparently.
+  Output stores the issue/PR header (title, state, author, labels) plus the
+  body. URL paths other than `/issues/N` or `/pull/N` (repo roots,
+  discussions, commits, blob views) fall through to Jina.
+- **[Jina Reader](https://jina.ai/reader/)** for everything else. Returns
+  LLM-ready markdown (title, source URL, published time, extracted body).
+  Anonymous first; falls back to the API key on rate-limit (429) or payment
+  (402) responses to preserve the key's token quota.
 - `yt-dlp` for known social/video hosts (planned)
-- `gh` CLI for GitHub PRs / issues (planned)
 - Drive API for `drive.google.com` (planned)
+
+#### Capture shortcuts
+
+`t add` accepts the canonical GitHub reference shorthand and expands it:
+
+```sh
+t add tokio-rs/tokio#5234            # -> source=url, origin=https://github.com/tokio-rs/tokio/issues/5234
+```
+
+The original `owner/repo#N` form is preserved in the molecule body. The
+triage daemon normalizes via `/issues/N`; if the number is actually a PR,
+the dispatch automatically falls back to `gh pr view`.
 
 Set `JINA_API_KEY=jina_...` to enable the fallback. Without it, the daemon
 runs on Jina's anonymous tier (20 RPM), which is plenty for personal capture

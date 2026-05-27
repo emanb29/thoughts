@@ -71,6 +71,29 @@ fn is_url(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
 
+/// Recognize the canonical GitHub reference form `owner/repo#N` and expand it
+/// into a full URL. Returns `None` if `s` doesn't match the shape.
+///
+/// We always expand to `/issues/N`; GitHub web auto-redirects to `/pull/N`
+/// if the number turns out to be a PR, and the triage daemon's gh dispatch
+/// tries both kinds when fetching.
+fn canonicalize_github_ref(s: &str) -> Option<String> {
+    let (owner_repo, num) = s.split_once('#')?;
+    let (owner, repo) = owner_repo.split_once('/')?;
+    let valid_ident = |x: &str| {
+        !x.is_empty()
+            && x.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    if !valid_ident(owner) || !valid_ident(repo) {
+        return None;
+    }
+    if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("https://github.com/{owner}/{repo}/issues/{num}"))
+}
+
 fn read_stdin() -> Result<String> {
     let mut buf = String::new();
     io::stdin()
@@ -91,6 +114,14 @@ fn add(
     };
     let target = target.trim().to_string();
     eyre::ensure!(!target.is_empty(), "refusing to capture empty thought");
+
+    // If the user typed the canonical GitHub form (owner/repo#N), expand it
+    // into a URL but remember the original for the molecule body so `t ls`
+    // preview shows what the user actually typed.
+    let (target, canonical_input) = match canonicalize_github_ref(&target) {
+        Some(url) => (url, Some(target)),
+        None => (target, None),
+    };
 
     let source = source.unwrap_or_else(|| {
         if is_url(&target) {
@@ -123,7 +154,9 @@ fn add(
             (body, origin, Some(digest), name)
         }
         Source::Url => {
-            let body = note.unwrap_or_else(|| target.clone());
+            let body = note
+                .or(canonical_input)
+                .unwrap_or_else(|| target.clone());
             let origin = origin.or_else(|| Some(target.clone()));
             (body, origin, None, None)
         }

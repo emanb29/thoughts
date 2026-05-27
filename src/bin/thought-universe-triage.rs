@@ -182,6 +182,12 @@ async fn process(ctx: &Ctx, meta: &Molecule, blobs: &Path) -> Outcome {
                     reason: "url source without origin".into(),
                 };
             };
+            // Route github.com issue/PR URLs through `gh` (handles private
+            // repos via the user's local gh auth, which Jina can't). Anything
+            // else, or github URLs we can't recognize, falls through to Jina.
+            if let Some(gh_ref) = parse_github_url(url) {
+                return fetch_github(&gh_ref, blobs).await;
+            }
             fetch_url(ctx, url, blobs).await
         }
         "manual" | "clipboard" | "voice" | "agent" => Outcome::Triaged { blob: None },
@@ -374,4 +380,174 @@ fn apply(
             .unwrap_or_default()
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GitHub fetcher (issues + pull requests via `gh` CLI)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GhKind {
+    Issue,
+    Pr,
+}
+
+impl GhKind {
+    fn subcommand(self) -> &'static str {
+        match self {
+            GhKind::Issue => "issue",
+            GhKind::Pr => "pr",
+        }
+    }
+    fn other(self) -> Self {
+        match self {
+            GhKind::Issue => GhKind::Pr,
+            GhKind::Pr => GhKind::Issue,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct GhRef {
+    owner: String,
+    repo: String,
+    kind: GhKind,
+    number: u64,
+}
+
+impl GhRef {
+    fn repo_slug(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+}
+
+/// Parse a github.com issue or pull request URL into its constituent parts.
+/// Returns None for any github URL that isn't a /issues/N or /pull/N
+/// (repo root, discussions, commits, blobs, etc. fall through to Jina).
+fn parse_github_url(url: &str) -> Option<GhRef> {
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("http://github.com/"))
+        .or_else(|| url.strip_prefix("https://www.github.com/"))?;
+    // Strip query string / fragment / trailing slash.
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.len() != 4 {
+        return None;
+    }
+    let kind = match segments[2] {
+        "issues" => GhKind::Issue,
+        "pull" => GhKind::Pr,
+        _ => return None,
+    };
+    let number: u64 = segments[3].parse().ok()?;
+    let owner = segments[0];
+    let repo = segments[1];
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(GhRef {
+        owner: owner.into(),
+        repo: repo.into(),
+        kind,
+        number,
+    })
+}
+
+async fn fetch_github(gh_ref: &GhRef, blobs: &Path) -> Outcome {
+    // Try the kind declared by the URL first; on the "wrong kind" signal,
+    // try the other (GitHub redirects /issues/N <-> /pull/N on the web,
+    // but the gh CLI is strict about which subcommand to use).
+    let primary = run_gh_view(gh_ref, gh_ref.kind).await;
+    let final_run = match primary {
+        GhRun::Ok(stdout) => return triage_blob(stdout, blobs),
+        GhRun::WrongKind => run_gh_view(gh_ref, gh_ref.kind.other()).await,
+        other => other,
+    };
+    match final_run {
+        GhRun::Ok(stdout) => triage_blob(stdout, blobs),
+        GhRun::WrongKind => Outcome::Unavailable {
+            reason: format!(
+                "gh: neither issue nor pr matched {}#{}",
+                gh_ref.repo_slug(),
+                gh_ref.number
+            ),
+        },
+        GhRun::NeedsAuth(detail) => {
+            eprintln!("triage: gh needs_auth: {detail}");
+            Outcome::NeedsAuth {
+                provider: "github_private".into(),
+            }
+        }
+        GhRun::NotFound(detail) => Outcome::Unavailable {
+            // 404 is ambiguous: could be deleted, or private repo without
+            // local gh auth. The unavailable retry budget gives the user
+            // time to `gh auth login` if that's the cause; truly-deleted
+            // URLs flow through to dead after --max-attempts.
+            reason: format!("gh HTTP 404 (deleted or private without auth): {detail}"),
+        },
+        GhRun::Spawn(e) => Outcome::Unavailable {
+            reason: format!("gh spawn (gh installed?): {e}"),
+        },
+        GhRun::Other(detail) => Outcome::Unavailable {
+            reason: format!("gh failed: {detail}"),
+        },
+    }
+}
+
+enum GhRun {
+    Ok(Vec<u8>),
+    WrongKind,
+    NeedsAuth(String),
+    NotFound(String),
+    Spawn(String),
+    Other(String),
+}
+
+async fn run_gh_view(gh_ref: &GhRef, kind: GhKind) -> GhRun {
+    let repo = gh_ref.repo_slug();
+    let number = gh_ref.number.to_string();
+    let output = tokio::process::Command::new("gh")
+        .args([kind.subcommand(), "view", &number, "--repo", &repo])
+        .output()
+        .await;
+    let output = match output {
+        Ok(o) => o,
+        Err(e) => return GhRun::Spawn(e.to_string()),
+    };
+    if output.status.success() {
+        return GhRun::Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let lc = stderr.to_ascii_lowercase();
+    // gh's exact wording shifts between versions; match on robust signals.
+    if lc.contains("not a pull request") || lc.contains("not an issue") {
+        return GhRun::WrongKind;
+    }
+    if lc.contains("authentication") || lc.contains("not logged into") || lc.contains("gh auth login") {
+        return GhRun::NeedsAuth(stderr);
+    }
+    if lc.contains("http 401") || lc.contains("http 403") {
+        return GhRun::NeedsAuth(stderr);
+    }
+    if lc.contains("http 404") || lc.contains("could not resolve") || lc.contains("no such") {
+        return GhRun::NotFound(stderr);
+    }
+    GhRun::Other(stderr)
+}
+
+fn triage_blob(stdout: Vec<u8>, blobs: &Path) -> Outcome {
+    if stdout.is_empty() {
+        return Outcome::Unavailable {
+            reason: "gh returned empty body".into(),
+        };
+    }
+    let digest = hash_bytes(&stdout);
+    if let Err(e) = store_blob(blobs, &digest, &stdout) {
+        return Outcome::Unavailable {
+            reason: format!("blob store: {e:#}"),
+        };
+    }
+    Outcome::Triaged { blob: Some(digest) }
 }
