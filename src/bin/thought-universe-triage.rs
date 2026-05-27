@@ -40,6 +40,10 @@ enum Outcome {
 struct Ctx {
     client: reqwest::Client,
     max_backoff: Duration,
+    /// Optional Jina Reader API key. We try anonymous first to preserve the
+    /// key's token quota; only fall back to the key when the anonymous request
+    /// is rejected for rate-limit or payment reasons.
+    jina_key: Option<String>,
 }
 
 #[tokio::main]
@@ -53,9 +57,14 @@ async fn main() -> Result<()> {
         .build()
         .context("building reqwest client")?;
 
+    let jina_key = std::env::var("JINA_API_KEY").ok().filter(|s| !s.is_empty());
+    if jina_key.is_some() {
+        eprintln!("triage: JINA_API_KEY present (fallback for rate-limit / payment failures)");
+    }
     let ctx = Ctx {
         client,
         max_backoff: Duration::from_secs(cli.max_backoff),
+        jina_key,
     };
 
     if cli.once {
@@ -154,51 +163,106 @@ async fn process(ctx: &Ctx, meta: &Molecule, blobs: &Path) -> Outcome {
     }
 }
 
+/// Fetch a URL via Jina Reader (https://r.jina.ai/<url>).
+///
+/// Returns LLM-ready markdown instead of raw HTML, which is what Tier 1
+/// (Haiku atom extraction) wants downstream. Anonymous first, key only on
+/// rate-limit (429) or payment (402) failures so we preserve the key's
+/// token quota.
 async fn fetch_url(ctx: &Ctx, url: &str, blobs: &Path) -> Outcome {
-    let resp = match ctx.client.get(url).send().await {
+    let endpoint = format!("https://r.jina.ai/{url}");
+
+    let anon = match jina_request(&ctx.client, &endpoint, None).await {
         Ok(r) => r,
-        Err(e) => {
+        Err(e) => return e,
+    };
+
+    let resp = if matches!(anon.status, StatusCode::TOO_MANY_REQUESTS | StatusCode::PAYMENT_REQUIRED)
+        && ctx.jina_key.is_some()
+    {
+        eprintln!(
+            "triage: jina anonymous returned {} for {url}; retrying with API key",
+            anon.status
+        );
+        match jina_request(&ctx.client, &endpoint, ctx.jina_key.as_deref()).await {
+            Ok(r) => r,
+            Err(e) => return e,
+        }
+    } else {
+        anon
+    };
+
+    classify_jina(url, resp, blobs)
+}
+
+struct JinaResp {
+    status: StatusCode,
+    body: Vec<u8>,
+}
+
+async fn jina_request(
+    client: &reqwest::Client,
+    endpoint: &str,
+    api_key: Option<&str>,
+) -> std::result::Result<JinaResp, Outcome> {
+    let mut req = client.get(endpoint);
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| Outcome::Backoff {
+        reason: format!("jina send: {e}"),
+    })?;
+    let status = resp.status();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| Outcome::Backoff {
+            reason: format!("jina body: {e}"),
+        })?
+        .to_vec();
+    Ok(JinaResp { status, body })
+}
+
+fn classify_jina(url: &str, resp: JinaResp, blobs: &Path) -> Outcome {
+    let status = resp.status;
+    if status.is_success() {
+        let digest = hash_bytes(&resp.body);
+        if let Err(e) = store_blob(blobs, &digest, &resp.body) {
             return Outcome::Backoff {
-                reason: format!("send error: {e}"),
+                reason: format!("blob store: {e:#}"),
             };
         }
-    };
-    let status = resp.status();
+        return Outcome::Triaged { blob: Some(digest) };
+    }
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return Outcome::NeedsAuth {
             provider: provider_for(url),
         };
     }
-    if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+    if matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    ) {
+        // Jina returns 451 when the upstream target site returned a 4xx it can't
+        // recover from — treat the same as a direct 404 on the target.
         return Outcome::Dead {
-            reason: format!("HTTP {status}"),
+            reason: format!("jina HTTP {status}"),
+        };
+    }
+    if matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::PAYMENT_REQUIRED) {
+        // Either anonymous + no key, or key path also rejected.
+        return Outcome::Backoff {
+            reason: format!("jina HTTP {status} (anonymous + key both exhausted or unavailable)"),
         };
     }
     if status.is_server_error() {
         return Outcome::Backoff {
-            reason: format!("HTTP {status}"),
+            reason: format!("jina HTTP {status}"),
         };
     }
-    if !status.is_success() {
-        return Outcome::Backoff {
-            reason: format!("unexpected HTTP {status}"),
-        };
+    Outcome::Backoff {
+        reason: format!("jina HTTP {status}"),
     }
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            return Outcome::Backoff {
-                reason: format!("body read: {e}"),
-            };
-        }
-    };
-    let digest = hash_bytes(&bytes);
-    if let Err(e) = store_blob(blobs, &digest, &bytes) {
-        return Outcome::Backoff {
-            reason: format!("blob store: {e:#}"),
-        };
-    }
-    Outcome::Triaged { blob: Some(digest) }
 }
 
 fn provider_for(url: &str) -> String {

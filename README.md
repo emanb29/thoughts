@@ -80,13 +80,26 @@ thought-universe-triage --interval 30 --max-backoff 1800 --fetch-timeout 60
 
 ### Fetcher dispatch (current + planned)
 
-- Plain HTTP via `reqwest` — current default for URL molecules
+- [Jina Reader](https://jina.ai/reader/) — current default for URL molecules.
+  Returns LLM-ready markdown (title, source URL, published time, extracted
+  body). Anonymous first; falls back to the API key on rate-limit (429) or
+  payment (402) responses to preserve the key's token quota.
 - `yt-dlp` for known social/video hosts (planned)
 - `gh` CLI for GitHub PRs / issues (planned)
 - Drive API for `drive.google.com` (planned)
 
+Set `JINA_API_KEY=jina_...` to enable the fallback. Without it, the daemon
+runs on Jina's anonymous tier (20 RPM), which is plenty for personal capture
+rates. Get a free key at https://jina.ai/reader/.
+
 Failed-on-auth URLs get a provider tag (`google_drive`, `github_private`,
 `tiktok`, `facebook`, or falls back to the bare host).
+
+> Caveat: Jina returns HTTP 451 for any upstream 4xx/5xx it can't extract
+> from, which collapses real 404s and transient 503s into the same response.
+> The daemon treats 451 as `dead`. For genuinely transient upstream failures
+> this is lossy — you can manually flip a `dead` molecule back to `raw` to
+> retry.
 
 ## Cost model (planned)
 
