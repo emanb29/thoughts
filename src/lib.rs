@@ -19,8 +19,16 @@ pub struct Molecule {
     pub content_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// SHA-256 of the primary content blob. For URL captures after
+    /// extraction this is the markdown rendering of [`Extraction`]; for file
+    /// captures it's the file contents copied at capture time; for plain
+    /// text captures it's absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<String>,
+    /// SHA-256 of the structured JSON [`Extraction`] blob, when the URL
+    /// went through an extractor. Absent for file / text captures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_name: Option<String>,
     #[serde(default)]
@@ -577,6 +585,25 @@ fn short_count(n: u64) -> String {
     } else {
         n.to_string()
     }
+}
+
+/// Serialize an extraction twice and store both blobs in the content-
+/// addressed store. Returns `(markdown_blob_sha, json_blob_sha)`.
+///
+/// The markdown blob is the primary `Molecule.blob`; the JSON blob is
+/// stored alongside as `Molecule.blob_json` and is the structured
+/// fallback Tier 1 can fall back on when it wants typed access to a
+/// field the markdown convention doesn't expose.
+pub fn store_extraction(blobs_dir: &Path, extraction: &Extraction) -> Result<(String, String)> {
+    let json = serde_json::to_vec_pretty(extraction).context("serializing extraction json")?;
+    let json_digest = hash_bytes(&json);
+    store_blob(blobs_dir, &json_digest, &json)?;
+
+    let md = extraction.to_markdown().into_bytes();
+    let md_digest = hash_bytes(&md);
+    store_blob(blobs_dir, &md_digest, &md)?;
+
+    Ok((md_digest, json_digest))
 }
 
 #[cfg(test)]

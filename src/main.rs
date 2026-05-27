@@ -174,6 +174,7 @@ fn add(
         content_type: Some("text".to_string()),
         origin,
         blob,
+        blob_json: None,
         original_name,
         tags: Vec::new(),
         provider: None,

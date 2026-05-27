@@ -5,8 +5,8 @@ use clap::Parser;
 use eyre::{Context, Result};
 use reqwest::{StatusCode, redirect::Policy};
 use thoughts::{
-    Molecule, blobs_dir, hash_bytes, now_rfc3339_seconds, parse_molecule, scan_molecules,
-    store_blob, thoughts_dir, write_molecule,
+    Author, Comment, ContentType, Extraction, Molecule, blobs_dir, now_rfc3339_seconds,
+    parse_molecule, scan_molecules, store_extraction, thoughts_dir, write_molecule,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -44,7 +44,15 @@ struct Cli {
 
 #[derive(Debug)]
 enum Outcome {
-    Triaged { blob: Option<String> },
+    /// Successful triage. `blob` is the markdown rendering of the
+    /// extraction (the primary, human-readable blob); `blob_json` is the
+    /// structured JSON. For URL captures both are populated; for file /
+    /// manual / etc. both are None and the existing molecule.blob is left
+    /// untouched.
+    Triaged {
+        blob: Option<String>,
+        blob_json: Option<String>,
+    },
     NeedsAuth { provider: String },
     /// Definitively gone -- no retry. Used only when the source explicitly
     /// says so (direct 404/410 on the target) or the molecule itself is
@@ -169,7 +177,7 @@ async fn process(ctx: &Ctx, meta: &Molecule, blobs: &Path) -> Outcome {
     match meta.source.as_str() {
         "file" => {
             if meta.blob.is_some() {
-                Outcome::Triaged { blob: None }
+                Outcome::Triaged { blob: None, blob_json: None }
             } else {
                 Outcome::Dead {
                     reason: "file source without blob".into(),
@@ -190,7 +198,7 @@ async fn process(ctx: &Ctx, meta: &Molecule, blobs: &Path) -> Outcome {
             }
             fetch_url(ctx, url, blobs).await
         }
-        "manual" | "clipboard" | "voice" | "agent" => Outcome::Triaged { blob: None },
+        "manual" | "clipboard" | "voice" | "agent" => Outcome::Triaged { blob: None, blob_json: None },
         other => Outcome::Unavailable {
             reason: format!("unknown source: {other}"),
         },
@@ -260,13 +268,21 @@ async fn jina_request(
 fn classify_jina(url: &str, resp: JinaResp, blobs: &Path) -> Outcome {
     let status = resp.status;
     if status.is_success() {
-        let digest = hash_bytes(&resp.body);
-        if let Err(e) = store_blob(blobs, &digest, &resp.body) {
-            return Outcome::Unavailable {
-                reason: format!("blob store: {e:#}"),
-            };
+        let body_str = String::from_utf8_lossy(&resp.body).into_owned();
+        let extraction = build_jina_extraction(url, &body_str);
+        match store_extraction(blobs, &extraction) {
+            Ok((md, json)) => {
+                return Outcome::Triaged {
+                    blob: Some(md),
+                    blob_json: Some(json),
+                };
+            }
+            Err(e) => {
+                return Outcome::Unavailable {
+                    reason: format!("blob store: {e:#}"),
+                };
+            }
         }
-        return Outcome::Triaged { blob: Some(digest) };
     }
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return Outcome::NeedsAuth {
@@ -333,10 +349,16 @@ fn apply(
 ) -> Result<()> {
     let now = now_rfc3339_seconds()?;
     match outcome {
-        Outcome::Triaged { blob } => {
+        Outcome::Triaged { blob, blob_json } => {
             meta.state = STATE_TRIAGED.into();
+            // Only overwrite blob fields when the extractor produced new ones.
+            // File captures carry blob from capture time and pass through
+            // with both fields None, leaving the existing blob untouched.
             if let Some(b) = blob {
                 meta.blob = Some(b);
+            }
+            if let Some(b) = blob_json {
+                meta.blob_json = Some(b);
             }
             meta.last_attempt_at = Some(now);
             meta.last_error = None;
@@ -460,13 +482,38 @@ async fn fetch_github(gh_ref: &GhRef, blobs: &Path) -> Outcome {
     // try the other (GitHub redirects /issues/N <-> /pull/N on the web,
     // but the gh CLI is strict about which subcommand to use).
     let primary = run_gh_view(gh_ref, gh_ref.kind).await;
-    let final_run = match primary {
-        GhRun::Ok(stdout) => return triage_blob(stdout, blobs),
-        GhRun::WrongKind => run_gh_view(gh_ref, gh_ref.kind.other()).await,
-        other => other,
+    let (kind_used, json_bytes) = match primary {
+        GhRun::Ok(stdout) => (gh_ref.kind, stdout),
+        GhRun::WrongKind => match run_gh_view(gh_ref, gh_ref.kind.other()).await {
+            GhRun::Ok(stdout) => (gh_ref.kind.other(), stdout),
+            fail => return classify_gh_failure(gh_ref, fail),
+        },
+        fail => return classify_gh_failure(gh_ref, fail),
     };
-    match final_run {
-        GhRun::Ok(stdout) => triage_blob(stdout, blobs),
+
+    let view: GhView = match serde_json::from_slice(&json_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return Outcome::Unavailable {
+                reason: format!("gh JSON parse: {e}"),
+            };
+        }
+    };
+    let extraction = gh_view_to_extraction(gh_ref, kind_used, view, json_bytes);
+    match store_extraction(blobs, &extraction) {
+        Ok((md, json)) => Outcome::Triaged {
+            blob: Some(md),
+            blob_json: Some(json),
+        },
+        Err(e) => Outcome::Unavailable {
+            reason: format!("blob store: {e:#}"),
+        },
+    }
+}
+
+fn classify_gh_failure(gh_ref: &GhRef, run: GhRun) -> Outcome {
+    match run {
+        GhRun::Ok(_) => unreachable!("classify_gh_failure called on success"),
         GhRun::WrongKind => Outcome::Unavailable {
             reason: format!(
                 "gh: neither issue nor pr matched {}#{}",
@@ -481,10 +528,6 @@ async fn fetch_github(gh_ref: &GhRef, blobs: &Path) -> Outcome {
             }
         }
         GhRun::NotFound(detail) => Outcome::Unavailable {
-            // 404 is ambiguous: could be deleted, or private repo without
-            // local gh auth. The unavailable retry budget gives the user
-            // time to `gh auth login` if that's the cause; truly-deleted
-            // URLs flow through to dead after --max-attempts.
             reason: format!("gh HTTP 404 (deleted or private without auth): {detail}"),
         },
         GhRun::Spawn(e) => Outcome::Unavailable {
@@ -505,11 +548,24 @@ enum GhRun {
     Other(String),
 }
 
+/// Field list passed to `gh issue/pr view --json ...`. Kept narrow but
+/// covers what Extraction needs at the top level. Anything missing here
+/// is recoverable via Extraction.raw (the full JSON dump).
+const GH_JSON_FIELDS: &str = "title,body,state,author,labels,comments,createdAt,number,url";
+
 async fn run_gh_view(gh_ref: &GhRef, kind: GhKind) -> GhRun {
     let repo = gh_ref.repo_slug();
     let number = gh_ref.number.to_string();
     let output = tokio::process::Command::new("gh")
-        .args([kind.subcommand(), "view", &number, "--repo", &repo])
+        .args([
+            kind.subcommand(),
+            "view",
+            &number,
+            "--repo",
+            &repo,
+            "--json",
+            GH_JSON_FIELDS,
+        ])
         .output()
         .await;
     let output = match output {
@@ -521,7 +577,6 @@ async fn run_gh_view(gh_ref: &GhRef, kind: GhKind) -> GhRun {
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let lc = stderr.to_ascii_lowercase();
-    // gh's exact wording shifts between versions; match on robust signals.
     if lc.contains("not a pull request") || lc.contains("not an issue") {
         return GhRun::WrongKind;
     }
@@ -537,17 +592,225 @@ async fn run_gh_view(gh_ref: &GhRef, kind: GhKind) -> GhRun {
     GhRun::Other(stderr)
 }
 
-fn triage_blob(stdout: Vec<u8>, blobs: &Path) -> Outcome {
-    if stdout.is_empty() {
-        return Outcome::Unavailable {
-            reason: "gh returned empty body".into(),
-        };
+/// Subset of `gh issue|pr view --json ...` output we map to Extraction.
+/// Anything beyond this lives in Extraction.raw for future use.
+#[derive(serde::Deserialize)]
+struct GhView {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
+    #[serde(default)]
+    comments: Vec<GhComment>,
+    #[serde(default)]
+    #[serde(rename = "createdAt")]
+    created_at: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct GhAuthor {
+    #[serde(default)]
+    login: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct GhLabel {
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct GhComment {
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    body: String,
+    #[serde(default)]
+    #[serde(rename = "createdAt")]
+    created_at: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+fn gh_view_to_extraction(
+    gh_ref: &GhRef,
+    kind_used: GhKind,
+    v: GhView,
+    raw_json: Vec<u8>,
+) -> Extraction {
+    let source_url = v.url.clone().unwrap_or_else(|| {
+        format!(
+            "https://github.com/{}/{}/{}/{}",
+            gh_ref.owner,
+            gh_ref.repo,
+            match kind_used {
+                GhKind::Issue => "issues",
+                GhKind::Pr => "pull",
+            },
+            gh_ref.number
+        )
+    });
+
+    let author = v.author.map(|a| Author {
+        name: a.name,
+        handle: a.login,
+        url: a.url,
+    });
+
+    let labels: Vec<String> = v.labels.into_iter().map(|l| l.name).collect();
+
+    let comments: Vec<Comment> = v
+        .comments
+        .into_iter()
+        .map(|c| Comment {
+            author: c.author.map(|a| Author {
+                name: a.name,
+                handle: a.login,
+                url: a.url,
+            }),
+            body: c.body,
+            posted_at: c.created_at,
+            url: c.url,
+        })
+        .collect();
+
+    let raw = serde_json::from_slice::<serde_json::Value>(&raw_json).ok();
+
+    Extraction {
+        schema_version: Extraction::CURRENT_SCHEMA_VERSION,
+        source_url,
+        extractor: "gh".into(),
+        extractor_version: None,
+        title: v.title,
+        author,
+        published_at: v.created_at,
+        content_type: Some(match kind_used {
+            GhKind::Issue => ContentType::Issue,
+            GhKind::Pr => ContentType::Pr,
+        }),
+        language: None,
+        duration_secs: None,
+        description: None,
+        body: v.body,
+        transcript: None,
+        labels,
+        state: v.state.map(|s| s.to_ascii_lowercase()),
+        metrics: None,
+        comments,
+        thumbnail: None,
+        attached: vec![],
+        raw,
     }
-    let digest = hash_bytes(&stdout);
-    if let Err(e) = store_blob(blobs, &digest, &stdout) {
-        return Outcome::Unavailable {
-            reason: format!("blob store: {e:#}"),
+}
+
+/// Parse Jina Reader's markdown-with-headers output into an Extraction.
+///
+/// Jina returns content shaped like:
+/// ```text
+/// Title: <title>
+///
+/// URL Source: <source url>
+///
+/// Published Time: <HTTP-date or similar>
+///
+/// Warning: <occasional cache-staleness note, ignored>
+///
+/// Markdown Content:
+/// <body...>
+/// ```
+///
+/// The exact set of header lines varies by site (some pages have no
+/// `Published Time`, some include extra extracted metadata). We pull the
+/// ones we know and shove the rest into Extraction.raw under
+/// `jina_headers` so nothing is lost.
+fn build_jina_extraction(source_url: &str, body_with_headers: &str) -> Extraction {
+    let (header_block, body) = match body_with_headers.find("Markdown Content:") {
+        Some(idx) => {
+            let header = &body_with_headers[..idx];
+            let rest = &body_with_headers[idx + "Markdown Content:".len()..];
+            let rest = rest.strip_prefix('\n').unwrap_or(rest);
+            (header, rest)
+        }
+        None => ("", body_with_headers),
+    };
+
+    let mut title: Option<String> = None;
+    let mut published_at: Option<String> = None;
+    let mut headers_map = serde_json::Map::new();
+    for line in header_block.lines() {
+        let Some((k, v)) = line.split_once(": ") else {
+            continue;
         };
+        let key = k.trim();
+        let val = v.trim().to_string();
+        match key {
+            "Title" => title = Some(val.clone()),
+            "Published Time" => {
+                published_at = parse_http_date_to_rfc3339(&val).or(Some(val.clone()));
+            }
+            "URL Source" | "Warning" => { /* known but not lifted */ }
+            _ => {}
+        }
+        headers_map.insert(key.to_string(), serde_json::Value::String(val));
     }
-    Outcome::Triaged { blob: Some(digest) }
+
+    let raw = if headers_map.is_empty() {
+        None
+    } else {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "jina_headers".into(),
+            serde_json::Value::Object(headers_map),
+        );
+        Some(serde_json::Value::Object(obj))
+    };
+
+    let body_trimmed = body.trim();
+    let body = if body_trimmed.is_empty() {
+        None
+    } else {
+        Some(body_trimmed.to_string())
+    };
+
+    Extraction {
+        schema_version: Extraction::CURRENT_SCHEMA_VERSION,
+        source_url: source_url.to_string(),
+        extractor: "jina".into(),
+        extractor_version: None,
+        title,
+        author: None,
+        published_at,
+        content_type: Some(ContentType::Article),
+        language: None,
+        duration_secs: None,
+        description: None,
+        body,
+        transcript: None,
+        labels: vec![],
+        state: None,
+        metrics: None,
+        comments: vec![],
+        thumbnail: None,
+        attached: vec![],
+        raw,
+    }
+}
+
+/// Best-effort conversion of an HTTP date (RFC 7231 / 2822-ish) to RFC3339.
+/// Returns None if the input doesn't parse; caller falls back to the raw
+/// string.
+fn parse_http_date_to_rfc3339(s: &str) -> Option<String> {
+    use time::format_description::well_known::Rfc2822;
+    let parsed = OffsetDateTime::parse(s, &Rfc2822).ok()?;
+    parsed.format(&Rfc3339).ok()
 }
