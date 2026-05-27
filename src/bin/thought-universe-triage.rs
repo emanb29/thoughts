@@ -71,6 +71,10 @@ struct Ctx {
     /// key's token quota; only fall back to the key when the anonymous request
     /// is rejected for rate-limit or payment reasons.
     jina_key: Option<String>,
+    /// Which yt-dlp invocation path is usable on this host (direct, uvx, or
+    /// not available). Computed once at startup; the dispatcher consults it
+    /// per-fetch.
+    yt_dlp_mode: thoughts::doctor::YtDlpMode,
 }
 
 #[tokio::main]
@@ -99,11 +103,14 @@ async fn main() -> Result<()> {
         }
     );
 
+    let yt_dlp_mode = thoughts::doctor::yt_dlp_mode();
+
     let ctx = Ctx {
         client,
         max_backoff: Duration::from_secs(cli.max_backoff),
         max_attempts: cli.max_attempts,
         jina_key,
+        yt_dlp_mode,
     };
 
     if cli.once {
@@ -201,11 +208,13 @@ async fn process(ctx: &Ctx, meta: &Molecule, blobs: &Path) -> Outcome {
                     reason: "url source without origin".into(),
                 };
             };
-            // Route github.com issue/PR URLs through `gh` (handles private
-            // repos via the user's local gh auth, which Jina can't). Anything
-            // else, or github URLs we can't recognize, falls through to Jina.
+            // Dispatch by host. Order: gh (github issue/PR), yt-dlp (video /
+            // social / audio whitelist), Jina (everything else).
             if let Some(gh_ref) = parse_github_url(url) {
                 return fetch_github(&gh_ref, blobs).await;
+            }
+            if let Some(provider) = yt_dlp_provider_for(url) {
+                return fetch_ytdlp(ctx, url, blobs, provider).await;
             }
             fetch_url(ctx, url, blobs).await
         }
@@ -824,4 +833,294 @@ fn parse_http_date_to_rfc3339(s: &str) -> Option<String> {
     use time::format_description::well_known::Rfc2822;
     let parsed = OffsetDateTime::parse(s, &Rfc2822).ok()?;
     parsed.format(&Rfc3339).ok()
+}
+
+// ---------------------------------------------------------------------------
+// yt-dlp fetcher (video / social / audio hosts)
+// ---------------------------------------------------------------------------
+
+/// Hosts the daemon routes through yt-dlp instead of Jina. Match is
+/// suffix-based so subdomains (m.youtube.com, music.youtube.com,
+/// www.tiktok.com, ...) are picked up automatically.
+///
+/// Each entry pairs a host suffix with a stable provider label that
+/// flows into `needs_auth.provider` for the eventual auth-refresh
+/// batch trigger.
+const YT_DLP_HOSTS: &[(&str, &str)] = &[
+    ("youtube.com", "youtube"),
+    ("youtu.be", "youtube"),
+    ("tiktok.com", "tiktok"),
+    ("instagram.com", "instagram"),
+    ("facebook.com", "facebook"),
+    ("fb.com", "facebook"),
+    ("fb.watch", "facebook"),
+    ("twitter.com", "twitter"),
+    ("x.com", "twitter"),
+    ("vimeo.com", "vimeo"),
+    ("twitch.tv", "twitch"),
+    ("v.redd.it", "reddit_video"),
+    ("soundcloud.com", "soundcloud"),
+    ("podcasts.apple.com", "apple_podcasts"),
+    ("open.spotify.com", "spotify"),
+    ("spotify.com", "spotify"),
+];
+
+/// Returns `Some(provider)` if the URL's host matches a yt-dlp
+/// whitelist entry. Hosts not in the list fall through to Jina.
+fn yt_dlp_provider_for(url: &str) -> Option<&'static str> {
+    let host = url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    for (suffix, provider) in YT_DLP_HOSTS {
+        if host == *suffix || host.ends_with(&format!(".{suffix}")) {
+            return Some(provider);
+        }
+    }
+    None
+}
+
+async fn fetch_ytdlp(ctx: &Ctx, url: &str, blobs: &Path, provider: &'static str) -> Outcome {
+    use thoughts::doctor::YtDlpMode;
+    if ctx.yt_dlp_mode == YtDlpMode::Unavailable {
+        return Outcome::Unavailable {
+            reason: "yt-dlp not installed (and no uv fallback) -- run `t doctor` for install hints"
+                .into(),
+        };
+    }
+
+    let json_bytes = match run_ytdlp_metadata(ctx.yt_dlp_mode, url).await {
+        Ok(b) => b,
+        Err(outcome) => return outcome,
+    };
+
+    let raw: serde_json::Value = match serde_json::from_slice(&json_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return Outcome::Unavailable {
+                reason: format!("yt-dlp JSON parse: {e}"),
+            };
+        }
+    };
+
+    let extraction = ytdlp_json_to_extraction(url, provider, raw);
+    match store_extraction(blobs, &extraction) {
+        Ok((md, json)) => Outcome::Triaged {
+            blob: Some(md),
+            blob_json: Some(json),
+        },
+        Err(e) => Outcome::Unavailable {
+            reason: format!("blob store: {e:#}"),
+        },
+    }
+}
+
+/// Shell out to yt-dlp (or `uvx yt-dlp`) and capture the
+/// `--dump-single-json --skip-download` JSON dump. Errors are mapped
+/// into Outcomes here -- the caller just propagates.
+async fn run_ytdlp_metadata(
+    mode: thoughts::doctor::YtDlpMode,
+    url: &str,
+) -> std::result::Result<Vec<u8>, Outcome> {
+    use thoughts::doctor::YtDlpMode;
+
+    let mut cmd = match mode {
+        YtDlpMode::Direct => {
+            let mut c = tokio::process::Command::new("yt-dlp");
+            c.args([
+                "--dump-single-json",
+                "--skip-download",
+                "--no-warnings",
+                "--no-call-home",
+                url,
+            ]);
+            c
+        }
+        YtDlpMode::Uvx => {
+            let mut c = tokio::process::Command::new("uvx");
+            c.args([
+                "yt-dlp",
+                "--dump-single-json",
+                "--skip-download",
+                "--no-warnings",
+                "--no-call-home",
+                url,
+            ]);
+            c
+        }
+        YtDlpMode::Unavailable => unreachable!(),
+    };
+
+    let output = match cmd.output().await {
+        Ok(o) => o,
+        Err(e) => {
+            return Err(Outcome::Unavailable {
+                reason: format!("yt-dlp spawn: {e}"),
+            });
+        }
+    };
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(classify_ytdlp_stderr(&stderr, url))
+}
+
+fn classify_ytdlp_stderr(stderr: &str, url: &str) -> Outcome {
+    let lc = stderr.to_ascii_lowercase();
+    // Auth-gated content: private, login wall, age gate without auth.
+    if lc.contains("private")
+        || lc.contains("sign in to confirm")
+        || lc.contains("login required")
+        || lc.contains("members-only")
+        || lc.contains("requires a subscription")
+    {
+        return Outcome::NeedsAuth {
+            provider: yt_dlp_provider_for(url).unwrap_or("unknown").into(),
+        };
+    }
+    // Geo / age block without auth.
+    if lc.contains("not available in your country") || lc.contains("age-restricted") {
+        return Outcome::NeedsAuth {
+            provider: yt_dlp_provider_for(url).unwrap_or("unknown").into(),
+        };
+    }
+    // Explicit "gone" signals.
+    if lc.contains("video unavailable")
+        || lc.contains("has been removed")
+        || lc.contains("does not exist")
+        || lc.contains("http error 404")
+    {
+        return Outcome::Dead {
+            reason: format!("yt-dlp: {}", stderr_first_line(stderr)),
+        };
+    }
+    // Extractor breakage -- yt-dlp lost the cat-and-mouse with this site
+    // for the moment. Retry budget will give the user time to upgrade
+    // yt-dlp; truly persistent breakage flows to dead after max_attempts.
+    if lc.contains("unable to extract") || lc.contains("extractor error") {
+        return Outcome::Unavailable {
+            reason: format!("yt-dlp extractor: {}", stderr_first_line(stderr)),
+        };
+    }
+    Outcome::Unavailable {
+        reason: format!("yt-dlp: {}", stderr_first_line(stderr)),
+    }
+}
+
+fn stderr_first_line(s: &str) -> String {
+    s.lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Map yt-dlp's `--dump-single-json` output onto our Extraction
+/// schema. The full JSON is kept under Extraction.raw so any field we
+/// haven't lifted is still available downstream.
+fn ytdlp_json_to_extraction(
+    source_url: &str,
+    provider: &'static str,
+    raw: serde_json::Value,
+) -> Extraction {
+    let s = |k: &str| {
+        raw.get(k)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
+    let u64_field = |k: &str| raw.get(k).and_then(|v| v.as_u64());
+
+    let title = s("title");
+    let description = s("description");
+    let duration_secs = u64_field("duration");
+
+    let extractor_version = s("extractor").map(|e| format!("yt-dlp/{e}"));
+
+    let author = {
+        let name = s("uploader").or_else(|| s("channel"));
+        // yt-dlp returns YouTube handles as "@RickAstleyYT" but TikTok/etc.
+        // as bare usernames. The schema convention is bare; the markdown
+        // renderer adds the @ on display.
+        let handle = s("uploader_id")
+            .or_else(|| s("channel_id"))
+            .map(|h| h.trim_start_matches('@').to_string());
+        let url_ = s("uploader_url").or_else(|| s("channel_url"));
+        if name.is_some() || handle.is_some() || url_.is_some() {
+            Some(Author {
+                name,
+                handle,
+                url: url_,
+            })
+        } else {
+            None
+        }
+    };
+
+    let published_at = s("upload_date").and_then(|d| parse_ytdlp_upload_date(&d));
+
+    let language = s("language");
+
+    let metrics = {
+        let views = u64_field("view_count");
+        let likes = u64_field("like_count");
+        let comments_count = u64_field("comment_count");
+        if views.is_some() || likes.is_some() || comments_count.is_some() {
+            Some(thoughts::Metrics {
+                views,
+                likes,
+                comments_count,
+                other: Default::default(),
+            })
+        } else {
+            None
+        }
+    };
+
+    let content_type = Some(match provider {
+        "soundcloud" | "apple_podcasts" => ContentType::PodcastEpisode,
+        "spotify" => ContentType::MusicTrack,
+        _ => ContentType::Video,
+    });
+
+    Extraction {
+        schema_version: Extraction::CURRENT_SCHEMA_VERSION,
+        source_url: source_url.to_string(),
+        extractor: "yt-dlp".into(),
+        extractor_version,
+        title,
+        author,
+        published_at,
+        content_type,
+        language,
+        duration_secs,
+        description,
+        body: None,       // captions land here in step 5
+        transcript: None, // ditto
+        labels: vec![],
+        state: None,
+        metrics,
+        comments: vec![],
+        thumbnail: None,
+        attached: vec![],
+        raw: Some(raw),
+    }
+}
+
+/// yt-dlp returns `upload_date` as a YYYYMMDD string (no timezone).
+/// Treat as UTC midnight and convert to RFC3339.
+fn parse_ytdlp_upload_date(s: &str) -> Option<String> {
+    if s.len() != 8 || !s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let y: i32 = s[0..4].parse().ok()?;
+    let m: u8 = s[4..6].parse().ok()?;
+    let d: u8 = s[6..8].parse().ok()?;
+    let month = time::Month::try_from(m).ok()?;
+    let date = time::Date::from_calendar_date(y, month, d).ok()?;
+    let dt = date.with_hms(0, 0, 0).ok()?.assume_utc();
+    dt.format(&Rfc3339).ok()
 }

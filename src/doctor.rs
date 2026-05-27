@@ -94,6 +94,43 @@ fn check_gh() -> Prereq {
     }
 }
 
+/// How the daemon should invoke yt-dlp at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YtDlpMode {
+    /// `yt-dlp ...` directly on PATH. Preferred when available.
+    Direct,
+    /// `uvx yt-dlp ...` via Astral's uv. Fallback when yt-dlp isn't
+    /// directly installed but uv is.
+    Uvx,
+    /// Neither yt-dlp nor uv is present; the dispatcher should skip
+    /// video/social URLs (they'll mark unavailable until the user
+    /// installs one).
+    Unavailable,
+}
+
+/// Probe which yt-dlp invocation path is usable on this host. Mirrors
+/// the logic in [`check_yt_dlp`] but returns the actionable mode
+/// instead of a display-shape `Prereq`.
+pub fn yt_dlp_mode() -> YtDlpMode {
+    if Command::new("yt-dlp")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return YtDlpMode::Direct;
+    }
+    if Command::new("uv")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return YtDlpMode::Uvx;
+    }
+    YtDlpMode::Unavailable
+}
+
 fn check_yt_dlp() -> Prereq {
     if let Some(v) = run_version("yt-dlp", &["--version"]) {
         return Prereq {
