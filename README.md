@@ -93,12 +93,22 @@ exhausted a real retry budget.
   Output stores the issue/PR header (title, state, author, labels) plus the
   body. URL paths other than `/issues/N` or `/pull/N` (repo roots,
   discussions, commits, blob views) fall through to Jina.
+- **Google Drive** for `docs.google.com/{document,spreadsheets,presentation}/d/<ID>`
+  and `drive.google.com/file/d/<ID>` (plus the `open?id=<ID>` alias).
+  Uses Google's public `/export?format=...` endpoints — no auth required
+  for "anyone with link" content. Google Docs come back as markdown,
+  Sheets as CSV, Slides as PDF (stored as attached). Private content
+  redirects to `accounts.google.com` and is classified
+  `needs_auth(google_drive)` until OAuth/rclone is wired (deferred).
+  Folder URLs fall through to Jina.
+- **`yt-dlp`** (direct or `uvx` fallback) for video / social / audio
+  hosts: youtube, tiktok, instagram, facebook, twitter/x, vimeo, twitch,
+  v.redd.it, soundcloud, apple_podcasts, spotify (metadata-only). Pulls
+  metadata + captions (VTT → plain text) + thumbnails (<2 MB).
 - **[Jina Reader](https://jina.ai/reader/)** for everything else. Returns
   LLM-ready markdown (title, source URL, published time, extracted body).
   Anonymous first; falls back to the API key on rate-limit (429) or payment
   (402) responses to preserve the key's token quota.
-- `yt-dlp` for known social/video hosts (planned)
-- Drive API for `drive.google.com` (planned)
 
 #### Capture shortcuts
 

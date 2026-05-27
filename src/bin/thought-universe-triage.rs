@@ -209,10 +209,15 @@ async fn process(ctx: &Ctx, meta: &Molecule, blobs: &Path) -> Outcome {
                     reason: "url source without origin".into(),
                 };
             };
-            // Dispatch by host. Order: gh (github issue/PR), yt-dlp (video /
-            // social / audio whitelist), Jina (everything else).
+            // Dispatch by host. Order: gh (github issue/PR), gdrive (Google
+            // Docs / Sheets / Slides / Drive files via public export URLs),
+            // yt-dlp (video / social / audio whitelist), Jina (everything
+            // else).
             if let Some(gh_ref) = parse_github_url(url) {
                 return fetch_github(&gh_ref, blobs).await;
+            }
+            if let Some(gd_ref) = parse_gdrive_url(url) {
+                return fetch_gdrive(ctx, url, &gd_ref, blobs).await;
             }
             if let Some(provider) = yt_dlp_provider_for(url) {
                 return fetch_ytdlp(ctx, url, blobs, provider).await;
@@ -1327,4 +1332,482 @@ async fn fetch_ytdlp_thumbnail(
         is_thumbnail: true,
     };
     Some((digest, att))
+}
+
+// ---------------------------------------------------------------------------
+// Google Drive extractor (public-share-link content only -- private content
+// becomes needs_auth(google_drive) and waits until we wire OAuth/rclone.)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GDriveKind {
+    /// docs.google.com/document/d/<ID>/... -> export?format=md
+    Document,
+    /// docs.google.com/spreadsheets/d/<ID>/... -> export?format=csv
+    Spreadsheet,
+    /// docs.google.com/presentation/d/<ID>/... -> export/pdf
+    /// Body is binary PDF; we store as attached and leave Extraction.body
+    /// empty.
+    Presentation,
+    /// drive.google.com/file/d/<ID>/... or open?id=<ID>
+    File,
+}
+
+impl GDriveKind {
+    fn provider_label(&self) -> &'static str {
+        "google_drive"
+    }
+    fn content_type(&self) -> ContentType {
+        match self {
+            GDriveKind::Document => ContentType::Article,
+            GDriveKind::Spreadsheet => ContentType::Other("google_sheet".into()),
+            GDriveKind::Presentation => ContentType::Other("google_slides".into()),
+            GDriveKind::File => ContentType::Other("drive_file".into()),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct GDriveRef {
+    id: String,
+    kind: GDriveKind,
+}
+
+/// Recognize a Google Drive / Docs URL. Returns the file id + kind, or
+/// None for URLs we can't handle (folders, search, the Drive home page).
+fn parse_gdrive_url(url: &str) -> Option<GDriveRef> {
+    // Strip scheme and host first; we only care about the path + query.
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let (host, rest) = rest.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+
+    // Path through fragment / query stripped.
+    let path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let query = url
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(q))
+        .unwrap_or("");
+
+    match host {
+        "docs.google.com" => {
+            // /<document|spreadsheets|presentation>/d/<ID>/...
+            let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.len() < 3 || segs[1] != "d" {
+                return None;
+            }
+            let kind = match segs[0] {
+                "document" => GDriveKind::Document,
+                "spreadsheets" => GDriveKind::Spreadsheet,
+                "presentation" => GDriveKind::Presentation,
+                _ => return None,
+            };
+            Some(GDriveRef {
+                id: segs[2].to_string(),
+                kind,
+            })
+        }
+        "drive.google.com" => {
+            // /file/d/<ID>/...
+            let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.len() >= 3 && segs[0] == "file" && segs[1] == "d" {
+                return Some(GDriveRef {
+                    id: segs[2].to_string(),
+                    kind: GDriveKind::File,
+                });
+            }
+            // /open?id=<ID>
+            if segs.first().copied() == Some("open") {
+                let id = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("id="))?
+                    .to_string();
+                return Some(GDriveRef {
+                    id,
+                    kind: GDriveKind::File,
+                });
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn gdrive_export_url(gd: &GDriveRef) -> String {
+    match gd.kind {
+        GDriveKind::Document => {
+            format!("https://docs.google.com/document/d/{}/export?format=md", gd.id)
+        }
+        GDriveKind::Spreadsheet => {
+            format!(
+                "https://docs.google.com/spreadsheets/d/{}/export?format=csv",
+                gd.id
+            )
+        }
+        GDriveKind::Presentation => {
+            format!("https://docs.google.com/presentation/d/{}/export/pdf", gd.id)
+        }
+        GDriveKind::File => {
+            // The /uc endpoint serves the raw file. For files >100 MB Google
+            // injects a virus-scan confirmation page, but we cap at 2 MB so
+            // we won't hit it.
+            format!(
+                "https://drive.google.com/uc?id={}&export=download",
+                gd.id
+            )
+        }
+    }
+}
+
+async fn fetch_gdrive(
+    ctx: &Ctx,
+    source_url: &str,
+    gd: &GDriveRef,
+    blobs: &Path,
+) -> Outcome {
+    let endpoint = gdrive_export_url(gd);
+    let resp = match ctx.client.get(&endpoint).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Outcome::Unavailable {
+                reason: format!("gdrive send: {e}"),
+            };
+        }
+    };
+
+    // Auth detection: Google redirects unauthorized requests to
+    // accounts.google.com (or sometimes docs.google.com with a
+    // ServiceLogin path).
+    let final_url = resp.url().clone();
+    if final_url
+        .host_str()
+        .map(|h| h == "accounts.google.com" || final_url.path().contains("/ServiceLogin"))
+        .unwrap_or(false)
+    {
+        return Outcome::NeedsAuth {
+            provider: gd.kind.provider_label().into(),
+        };
+    }
+
+    let status = resp.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return Outcome::NeedsAuth {
+            provider: gd.kind.provider_label().into(),
+        };
+    }
+    if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+        return Outcome::Dead {
+            reason: format!("gdrive HTTP {status}"),
+        };
+    }
+    if !status.is_success() {
+        return Outcome::Unavailable {
+            reason: format!("gdrive HTTP {status}"),
+        };
+    }
+
+    // Extract title from Content-Disposition before consuming the body.
+    let title = resp
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_filename_from_disposition);
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+        .unwrap_or_else(|| "application/octet-stream".into());
+
+    let bytes = match resp.bytes().await {
+        Ok(b) => b.to_vec(),
+        Err(e) => {
+            return Outcome::Unavailable {
+                reason: format!("gdrive body: {e}"),
+            };
+        }
+    };
+
+    // Sometimes Google returns 200 with an HTML interstitial (e.g. the
+    // virus-scan confirmation for big files, or a soft auth wall). Heuristic:
+    // if mime is text/html and the body contains a sign-in form, treat as
+    // needs_auth.
+    if mime.starts_with("text/html") {
+        let snippet = std::str::from_utf8(&bytes[..bytes.len().min(2048)]).unwrap_or("");
+        let lc = snippet.to_ascii_lowercase();
+        if lc.contains("sign in") || lc.contains("signin") || lc.contains("accounts.google.com") {
+            return Outcome::NeedsAuth {
+                provider: gd.kind.provider_label().into(),
+            };
+        }
+    }
+
+    let mut extraction = Extraction {
+        schema_version: Extraction::CURRENT_SCHEMA_VERSION,
+        source_url: source_url.to_string(),
+        extractor: "gdrive".into(),
+        extractor_version: None,
+        title: title.clone().or_else(|| Some(format!("Drive {} ({})", gdrive_kind_label(gd.kind), gd.id))),
+        author: None,
+        published_at: None,
+        content_type: Some(gd.kind.content_type()),
+        language: None,
+        duration_secs: None,
+        description: None,
+        body: None,
+        transcript: None,
+        labels: vec![],
+        state: None,
+        metrics: None,
+        comments: vec![],
+        thumbnail: None,
+        attached: vec![],
+        raw: Some(serde_json::json!({
+            "gdrive": {
+                "id": gd.id,
+                "kind": gdrive_kind_label(gd.kind),
+                "export_url": endpoint,
+                "content_type_header": mime,
+                "content_disposition_filename": title.clone(),
+            }
+        })),
+    };
+
+    // Text-shaped exports: body = decoded text, no attachment.
+    // Binary exports: attached blob (subject to MAX_MEDIA_BYTES).
+    let is_text = matches!(gd.kind, GDriveKind::Document | GDriveKind::Spreadsheet);
+    if is_text {
+        match String::from_utf8(bytes) {
+            Ok(s) => extraction.body = Some(s),
+            Err(e) => {
+                return Outcome::Unavailable {
+                    reason: format!("gdrive body utf8: {e}"),
+                };
+            }
+        }
+    } else {
+        if (bytes.len() as u64) > Extraction::MAX_MEDIA_BYTES {
+            return Outcome::Unavailable {
+                reason: format!(
+                    "gdrive {} > {} byte cap; manual fetch required",
+                    bytes.len(),
+                    Extraction::MAX_MEDIA_BYTES
+                ),
+            };
+        }
+        let digest = hash_bytes(&bytes);
+        let bytes_len = bytes.len() as u64;
+        if let Err(e) = store_blob(blobs, &digest, &bytes) {
+            return Outcome::Unavailable {
+                reason: format!("gdrive blob store: {e:#}"),
+            };
+        }
+        let kind = match gd.kind {
+            GDriveKind::Presentation => AttachmentKind::Image, // PDF closest to image semantically
+            GDriveKind::File => match mime.split('/').next() {
+                Some("image") => AttachmentKind::Image,
+                Some("audio") => AttachmentKind::Audio,
+                Some("video") => AttachmentKind::Video,
+                _ => AttachmentKind::Image, // PDFs / generic binary land here
+            },
+            _ => unreachable!(),
+        };
+        extraction.attached.push(Attachment {
+            kind,
+            blob: digest,
+            bytes: bytes_len,
+            mime,
+            is_thumbnail: false,
+        });
+    }
+
+    match store_extraction(blobs, &extraction) {
+        Ok((md, json)) => Outcome::Triaged {
+            blob: Some(md),
+            blob_json: Some(json),
+        },
+        Err(e) => Outcome::Unavailable {
+            reason: format!("blob store: {e:#}"),
+        },
+    }
+}
+
+fn gdrive_kind_label(k: GDriveKind) -> &'static str {
+    match k {
+        GDriveKind::Document => "document",
+        GDriveKind::Spreadsheet => "spreadsheet",
+        GDriveKind::Presentation => "presentation",
+        GDriveKind::File => "file",
+    }
+}
+
+/// Parse a `filename` (or `filename*`) parameter out of a
+/// Content-Disposition header. Handles the two forms:
+///   - `attachment; filename="My Doc.md"`
+///   - `attachment; filename*=UTF-8''My%20Doc.md`
+///
+/// Returns the filename stem (without extension) since Google's exports
+/// always append a known suffix (`.md`, `.csv`, `.pdf`, ...) we'd rather
+/// strip.
+fn parse_filename_from_disposition(header: &str) -> Option<String> {
+    // Prefer filename* (RFC 5987) when present -- it carries the original
+    // Unicode filename; the unstarred `filename` is a fallback that may have
+    // been lossily transliterated.
+    let raw = header
+        .split(';')
+        .map(|p| p.trim())
+        .find_map(|p| p.strip_prefix("filename*="))
+        .map(|v| {
+            // Form: UTF-8''percent-encoded-name
+            v.split_once("''")
+                .map(|(_charset, name)| percent_decode(name))
+                .unwrap_or_else(|| v.to_string())
+        })
+        .or_else(|| {
+            header
+                .split(';')
+                .map(|p| p.trim())
+                .find_map(|p| p.strip_prefix("filename="))
+                .map(|v| v.trim_matches('"').to_string())
+        })?;
+    // Strip the extension Google appends.
+    let stem = raw.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or(raw);
+    if stem.is_empty() { None } else { Some(stem) }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod gdrive_tests {
+    use super::*;
+
+    #[test]
+    fn parses_document() {
+        let r = parse_gdrive_url("https://docs.google.com/document/d/ABC123/edit").unwrap();
+        assert_eq!(r.id, "ABC123");
+        assert_eq!(r.kind, GDriveKind::Document);
+    }
+
+    #[test]
+    fn parses_spreadsheet() {
+        let r = parse_gdrive_url(
+            "https://docs.google.com/spreadsheets/d/XYZ_long-id.ok/edit#gid=0",
+        )
+        .unwrap();
+        assert_eq!(r.id, "XYZ_long-id.ok");
+        assert_eq!(r.kind, GDriveKind::Spreadsheet);
+    }
+
+    #[test]
+    fn parses_presentation_with_query() {
+        let r = parse_gdrive_url(
+            "https://docs.google.com/presentation/d/PID42/edit?slide=42",
+        )
+        .unwrap();
+        assert_eq!(r.id, "PID42");
+        assert_eq!(r.kind, GDriveKind::Presentation);
+    }
+
+    #[test]
+    fn parses_file_d_form() {
+        let r = parse_gdrive_url("https://drive.google.com/file/d/FILEID/view").unwrap();
+        assert_eq!(r.id, "FILEID");
+        assert_eq!(r.kind, GDriveKind::File);
+    }
+
+    #[test]
+    fn parses_open_query_form() {
+        let r = parse_gdrive_url("https://drive.google.com/open?id=OPENID&authuser=0").unwrap();
+        assert_eq!(r.id, "OPENID");
+        assert_eq!(r.kind, GDriveKind::File);
+    }
+
+    #[test]
+    fn rejects_folder_url() {
+        assert!(parse_gdrive_url("https://drive.google.com/drive/folders/FID").is_none());
+    }
+
+    #[test]
+    fn rejects_unrelated_host() {
+        assert!(parse_gdrive_url("https://example.com/document/d/ABC/edit").is_none());
+        assert!(parse_gdrive_url("https://github.com/owner/repo/issues/1").is_none());
+    }
+
+    #[test]
+    fn rejects_drive_home() {
+        assert!(parse_gdrive_url("https://drive.google.com/").is_none());
+        assert!(parse_gdrive_url("https://docs.google.com/").is_none());
+    }
+
+    #[test]
+    fn export_url_per_kind() {
+        let doc = GDriveRef { id: "X".into(), kind: GDriveKind::Document };
+        assert_eq!(
+            gdrive_export_url(&doc),
+            "https://docs.google.com/document/d/X/export?format=md"
+        );
+        let sheet = GDriveRef { id: "Y".into(), kind: GDriveKind::Spreadsheet };
+        assert_eq!(
+            gdrive_export_url(&sheet),
+            "https://docs.google.com/spreadsheets/d/Y/export?format=csv"
+        );
+        let slides = GDriveRef { id: "Z".into(), kind: GDriveKind::Presentation };
+        assert_eq!(
+            gdrive_export_url(&slides),
+            "https://docs.google.com/presentation/d/Z/export/pdf"
+        );
+        let file = GDriveRef { id: "F".into(), kind: GDriveKind::File };
+        assert_eq!(
+            gdrive_export_url(&file),
+            "https://drive.google.com/uc?id=F&export=download"
+        );
+    }
+
+    #[test]
+    fn parses_filename_from_disposition_plain() {
+        assert_eq!(
+            parse_filename_from_disposition("attachment; filename=\"My Doc.md\""),
+            Some("My Doc".into())
+        );
+    }
+
+    #[test]
+    fn parses_filename_from_disposition_rfc5987() {
+        assert_eq!(
+            parse_filename_from_disposition(
+                "attachment; filename*=UTF-8''My%20Project%20Notes.csv"
+            ),
+            Some("My Project Notes".into())
+        );
+    }
+
+    #[test]
+    fn parses_filename_prefers_starred() {
+        // Starred should win over the legacy `filename` when both present.
+        assert_eq!(
+            parse_filename_from_disposition(
+                "attachment; filename=\"fallback.csv\"; filename*=UTF-8''Real%20Name.csv"
+            ),
+            Some("Real Name".into())
+        );
+    }
 }
