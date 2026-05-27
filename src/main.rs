@@ -147,6 +147,7 @@ fn add(
         attempts: None,
         last_error: None,
         last_attempt_at: None,
+        first_attempt_at: None,
     };
 
     let inbox = root.join("inbox");

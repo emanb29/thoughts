@@ -71,12 +71,20 @@ thought-universe-triage --interval 30 --max-backoff 1800 --fetch-timeout 60
 
 ### State machine
 
-| state         | meaning                                                                                                            |
-|---------------|--------------------------------------------------------------------------------------------------------------------|
-| `raw`         | freshly captured, not yet processed (or backed off after a transient failure)                                      |
-| `triaged`     | fetch + mechanical processing succeeded                                                                            |
-| `needs_auth`  | gated by credentials; tagged with `provider:` so refreshing one cred set unblocks every molecule for that provider |
-| `dead`        | 404 / DNS / definitively gone — no more retries                                                                    |
+| state         | meaning                                                                                                                          |
+|---------------|----------------------------------------------------------------------------------------------------------------------------------|
+| `raw`         | freshly captured, never attempted                                                                                                |
+| `triaged`     | fetch + mechanical processing succeeded                                                                                          |
+| `needs_auth`  | gated by credentials; tagged with `provider:` so refreshing one cred set unblocks every molecule for that provider               |
+| `unavailable` | transient or ambiguous failure (5xx, timeout, Jina 451). Retries with backoff; tracks `attempts` and `first_attempt_at`          |
+| `dead`        | either an explicit "gone" signal (direct 404/410), a malformed molecule, or `unavailable` exhausted its `--max-attempts` budget  |
+
+Retry schedule for `unavailable`: `10min × 2^(attempts-1)`, capped at
+`--max-backoff` (default 24h). Default `--max-attempts` is 8, giving each
+URL roughly 2 days of intermittent retries before being declared dead.
+Dead molecules keep `attempts` and `first_attempt_at` for forensics so
+you can tell at-a-glance whether something died on first contact or
+exhausted a real retry budget.
 
 ### Fetcher dispatch (current + planned)
 
@@ -97,9 +105,9 @@ Failed-on-auth URLs get a provider tag (`google_drive`, `github_private`,
 
 > Caveat: Jina returns HTTP 451 for any upstream 4xx/5xx it can't extract
 > from, which collapses real 404s and transient 503s into the same response.
-> The daemon treats 451 as `dead`. For genuinely transient upstream failures
-> this is lossy — you can manually flip a `dead` molecule back to `raw` to
-> retry.
+> The daemon routes 451 to `unavailable` (not `dead`), so genuinely transient
+> failures recover within the retry budget while real 404s eventually flow
+> through to `dead` after `--max-attempts`.
 
 ## Cost model (planned)
 
