@@ -52,9 +52,40 @@ impl PrereqStatus {
 }
 
 /// Run every check. Order: `gh`, `yt-dlp` (with `uv`/`uvx` fallback
-/// awareness), `ffmpeg`.
+/// awareness), `ffmpeg`, `gdrive-mcp` (presence of `npx` so we can
+/// later spawn the MCP server -- auth status is probed only at daemon
+/// startup since it requires actually talking to the server).
 pub fn check_all() -> Vec<Prereq> {
-    vec![check_gh(), check_yt_dlp(), check_ffmpeg()]
+    vec![
+        check_gh(),
+        check_yt_dlp(),
+        check_ffmpeg(),
+        check_gdrive_mcp(),
+    ]
+}
+
+/// Static probe for the gdrive MCP server's prerequisites. We can't
+/// actually spawn the server here (it's an async operation and might
+/// require OAuth interaction on first run), so this only checks
+/// whether `npx` is available -- the necessary runner for the npm-
+/// distributed reference server. The daemon does the real probe at
+/// startup.
+fn check_gdrive_mcp() -> Prereq {
+    let npx = run_version("npx", &["--version"]);
+    let (status, note) = match npx {
+        Some(_) => (
+            PrereqStatus::Present,
+            Some("npx present; daemon probes server at startup".into()),
+        ),
+        None => (PrereqStatus::Missing, None),
+    };
+    Prereq {
+        name: "gdrive-mcp",
+        status,
+        version: npx,
+        note,
+        purpose: "Google Drive (public + private content via MCP)",
+    }
 }
 
 fn check_gh() -> Prereq {
@@ -318,6 +349,25 @@ pub fn install_suggestions(name: &str, os: Os) -> Vec<String> {
             }
             Os::Windows => vec!["winget install Gyan.FFmpeg".into()],
         },
+        "gdrive-mcp" => {
+            let node_install = match os {
+                Os::Macos => "brew install node",
+                Os::Linux(LinuxFamily::Debian) => "apt install nodejs npm  # or use nvm",
+                Os::Linux(LinuxFamily::Fedora) => "dnf install nodejs npm",
+                Os::Linux(LinuxFamily::Arch) => "pacman -S nodejs npm",
+                Os::Linux(LinuxFamily::Alpine) => "apk add nodejs npm",
+                Os::Linux(LinuxFamily::Other) | Os::Unknown => "install Node.js (provides npx)",
+                Os::Windows => "winget install OpenJS.NodeJS",
+            };
+            vec![
+                format!("{node_install}  # for `npx`"),
+                "first-time auth: npx -y @modelcontextprotocol/server-gdrive auth  # interactive OAuth".into(),
+                "enable in daemon: THOUGHTS_MCP_GDRIVE=1 thought-universe-triage  (off by default)".into(),
+                "NOTE: @modelcontextprotocol/server-gdrive is deprecated upstream. The integration".into(),
+                "uses the MCP resources API (gdrive:///<file_id>), so any compatible server works.".into(),
+                "Override the spawn command with THOUGHTS_MCP_GDRIVE_CMD=\"...\" if you swap servers.".into(),
+            ]
+        }
         _ => vec![],
     }
 }

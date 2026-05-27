@@ -94,13 +94,22 @@ exhausted a real retry budget.
   body. URL paths other than `/issues/N` or `/pull/N` (repo roots,
   discussions, commits, blob views) fall through to Jina.
 - **Google Drive** for `docs.google.com/{document,spreadsheets,presentation}/d/<ID>`
-  and `drive.google.com/file/d/<ID>` (plus the `open?id=<ID>` alias).
-  Uses Google's public `/export?format=...` endpoints — no auth required
-  for "anyone with link" content. Google Docs come back as markdown,
-  Sheets as CSV, Slides as PDF (stored as attached). Private content
-  redirects to `accounts.google.com` and is classified
-  `needs_auth(google_drive)` until OAuth/rclone is wired (deferred).
-  Folder URLs fall through to Jina.
+  and `drive.google.com/file/d/<ID>` (plus the `open?id=<ID>` alias). Two
+  paths, with MCP preferred when configured:
+  - **MCP** (`gdrive-mcp`): handles public *and* private content via a
+    long-lived child-process MCP server. Off by default; opt in with
+    `THOUGHTS_MCP_GDRIVE=1`. First-time OAuth handshake required (run
+    `npx -y @modelcontextprotocol/server-gdrive auth` once). Override
+    the spawn command with `THOUGHTS_MCP_GDRIVE_CMD="..."` to swap to a
+    different MCP server (the upstream reference is deprecated but still
+    functional). Built on Anthropic's [`rmcp`](https://crates.io/crates/rmcp)
+    Rust SDK; the server is spawned once at daemon startup and kept
+    warm for the daemon's lifetime.
+  - **Public-export fallback** (`gdrive`): no auth, uses Google's
+    `/export?format=...` endpoints. Public-share-link content only;
+    private content → `needs_auth(google_drive)`.
+  Google Docs come back as markdown, Sheets as CSV, Slides as PDF
+  (stored as attached). Folder URLs fall through to Jina.
 - **`yt-dlp`** (direct or `uvx` fallback) for video / social / audio
   hosts: youtube, tiktok, instagram, facebook, twitter/x, vimeo, twitch,
   v.redd.it, soundcloud, apple_podcasts, spotify (metadata-only). Pulls

@@ -76,6 +76,13 @@ struct Ctx {
     /// not available). Computed once at startup; the dispatcher consults it
     /// per-fetch.
     yt_dlp_mode: thoughts::doctor::YtDlpMode,
+    /// Optional Google Drive MCP server. Spawned once at daemon startup and
+    /// kept alive for the daemon's lifetime; cleanup happens implicitly when
+    /// the daemon process exits and the child process pipe closes.
+    /// `None` means MCP wasn't enabled (THOUGHTS_MCP_GDRIVE unset) or the
+    /// spawn / initialize failed -- Drive URLs fall through to the public-
+    /// export path in that case.
+    mcp_gdrive: Option<std::sync::Arc<rmcp::service::RunningService<rmcp::service::RoleClient, ()>>>,
 }
 
 #[tokio::main]
@@ -106,12 +113,27 @@ async fn main() -> Result<()> {
 
     let yt_dlp_mode = thoughts::doctor::yt_dlp_mode();
 
+    let mcp_gdrive = match resolve_gdrive_mcp_cmd() {
+        None => None,
+        Some(argv) => match spawn_gdrive_mcp(&argv).await {
+            Ok(svc) => {
+                eprintln!("triage: gdrive-mcp: connected ({})", argv.join(" "));
+                Some(std::sync::Arc::new(svc))
+            }
+            Err(e) => {
+                eprintln!("triage: gdrive-mcp: disabled ({e})");
+                None
+            }
+        },
+    };
+
     let ctx = Ctx {
         client,
         max_backoff: Duration::from_secs(cli.max_backoff),
         max_attempts: cli.max_attempts,
         jina_key,
         yt_dlp_mode,
+        mcp_gdrive,
     };
 
     if cli.once {
@@ -217,7 +239,13 @@ async fn process(ctx: &Ctx, meta: &Molecule, blobs: &Path) -> Outcome {
                 return fetch_github(&gh_ref, blobs).await;
             }
             if let Some(gd_ref) = parse_gdrive_url(url) {
-                return fetch_gdrive(ctx, url, &gd_ref, blobs).await;
+                // Prefer the MCP server when configured (handles public *and*
+                // private content with one auth model); fall back to the
+                // public-export path when the daemon was started without it.
+                if let Some(mcp) = &ctx.mcp_gdrive {
+                    return fetch_gdrive_mcp(mcp, url, &gd_ref, blobs).await;
+                }
+                return fetch_gdrive_public(ctx, url, &gd_ref, blobs).await;
             }
             if let Some(provider) = yt_dlp_provider_for(url) {
                 return fetch_ytdlp(ctx, url, blobs, provider).await;
@@ -1461,7 +1489,7 @@ fn gdrive_export_url(gd: &GDriveRef) -> String {
     }
 }
 
-async fn fetch_gdrive(
+async fn fetch_gdrive_public(
     ctx: &Ctx,
     source_url: &str,
     gd: &GDriveRef,
@@ -1809,5 +1837,319 @@ mod gdrive_tests {
             ),
             Some("Real Name".into())
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Google Drive MCP client (auth bridge for private content)
+// ---------------------------------------------------------------------------
+
+/// Resolve which command the daemon should spawn for the Drive MCP server,
+/// based on env vars:
+///
+/// - `THOUGHTS_MCP_GDRIVE_CMD`: full argv as whitespace-separated tokens.
+///   When set (non-empty), the daemon uses exactly this. Lets you point at
+///   any compatible MCP server -- the upstream
+///   `@modelcontextprotocol/server-gdrive` is *deprecated*, so a community
+///   replacement is the future-proof option.
+/// - `THOUGHTS_MCP_GDRIVE`: opt-in flag for the legacy default. Values `1`,
+///   `true`, `yes` (case-insensitive) enable with
+///   `npx -y @modelcontextprotocol/server-gdrive`. Anything else (including
+///   unset) leaves MCP off.
+///
+/// Returns `Some(argv)` to spawn, or `None` to skip MCP entirely.
+fn resolve_gdrive_mcp_cmd() -> Option<Vec<String>> {
+    if let Ok(s) = std::env::var("THOUGHTS_MCP_GDRIVE_CMD")
+        && !s.trim().is_empty()
+    {
+        let argv: Vec<String> = s.split_whitespace().map(str::to_owned).collect();
+        if !argv.is_empty() {
+            return Some(argv);
+        }
+    }
+    let flag = std::env::var("THOUGHTS_MCP_GDRIVE")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(flag.as_str(), "1" | "true" | "yes") {
+        return Some(vec![
+            "npx".into(),
+            "-y".into(),
+            "@modelcontextprotocol/server-gdrive".into(),
+        ]);
+    }
+    None
+}
+
+/// Spawn the configured Drive MCP server and complete the JSON-RPC
+/// initialize handshake. The returned `RunningService` stays alive for the
+/// daemon's lifetime; cleanup is implicit at process exit when the child's
+/// stdio pipes close.
+///
+/// First-run auth is *not* automated here -- the user is expected to have
+/// already completed the server's OAuth handshake interactively (the legacy
+/// `@modelcontextprotocol/server-gdrive` requires running it once with the
+/// `auth` argument). If credentials are missing the server will fail to
+/// start and we surface the error so the daemon falls back to the
+/// public-export gdrive path.
+async fn spawn_gdrive_mcp(
+    argv: &[String],
+) -> eyre::Result<rmcp::service::RunningService<rmcp::service::RoleClient, ()>> {
+    use rmcp::ServiceExt;
+    use rmcp::transport::TokioChildProcess;
+
+    let (program, rest) = argv
+        .split_first()
+        .ok_or_else(|| eyre::eyre!("empty mcp gdrive command"))?;
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(rest);
+    let transport = TokioChildProcess::new(cmd)
+        .map_err(|e| eyre::eyre!("spawn {program}: {e}"))?;
+    let svc = ()
+        .serve(transport)
+        .await
+        .map_err(|e| eyre::eyre!("mcp initialize: {e}"))?;
+    Ok(svc)
+}
+
+async fn fetch_gdrive_mcp(
+    mcp: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+    source_url: &str,
+    gd: &GDriveRef,
+    blobs: &Path,
+) -> Outcome {
+    use rmcp::model::{ReadResourceRequestParam, ResourceContents};
+
+    // The official server exposes file content via the `gdrive:///<file_id>`
+    // URI scheme; binary files come back base64 with a `blob` field, text /
+    // exported-Doc content comes back as `text`.
+    let uri = format!("gdrive:///{}", gd.id);
+    let result = mcp
+        .peer()
+        .read_resource(ReadResourceRequestParam { uri: uri.clone() })
+        .await;
+    let resp = match result {
+        Ok(r) => r,
+        Err(e) => return classify_mcp_gdrive_error(e),
+    };
+
+    // Pull out the first content entry. The MCP spec allows multiple
+    // (multi-page exports etc.); the gdrive server returns one per file.
+    let Some(content) = resp.contents.into_iter().next() else {
+        return Outcome::Unavailable {
+            reason: "gdrive-mcp: empty resource response".into(),
+        };
+    };
+
+    let (text_body, blob_bytes, mime) = match content {
+        ResourceContents::TextResourceContents {
+            text, mime_type, ..
+        } => (Some(text), None, mime_type),
+        ResourceContents::BlobResourceContents {
+            blob, mime_type, ..
+        } => {
+            // The blob field is base64-encoded per MCP spec.
+            let decoded = match base64_decode(&blob) {
+                Some(b) => b,
+                None => {
+                    return Outcome::Unavailable {
+                        reason: "gdrive-mcp: blob base64 decode failed".into(),
+                    };
+                }
+            };
+            (None, Some(decoded), mime_type)
+        }
+    };
+    let mime = mime.unwrap_or_else(|| "application/octet-stream".to_string());
+
+    let mut extraction = Extraction {
+        schema_version: Extraction::CURRENT_SCHEMA_VERSION,
+        source_url: source_url.to_string(),
+        extractor: "gdrive-mcp".into(),
+        extractor_version: None,
+        title: Some(format!("Drive {} ({})", gdrive_kind_label(gd.kind), gd.id)),
+        author: None,
+        published_at: None,
+        content_type: Some(gd.kind.content_type()),
+        language: None,
+        duration_secs: None,
+        description: None,
+        body: None,
+        transcript: None,
+        labels: vec![],
+        state: None,
+        metrics: None,
+        comments: vec![],
+        thumbnail: None,
+        attached: vec![],
+        raw: Some(serde_json::json!({
+            "gdrive_mcp": {
+                "id": gd.id,
+                "kind": gdrive_kind_label(gd.kind),
+                "uri": uri,
+                "mime": mime,
+            }
+        })),
+    };
+
+    if let Some(text) = text_body {
+        extraction.body = Some(text);
+    } else if let Some(bytes) = blob_bytes {
+        if (bytes.len() as u64) > Extraction::MAX_MEDIA_BYTES {
+            return Outcome::Unavailable {
+                reason: format!(
+                    "gdrive-mcp {} > {} byte cap",
+                    bytes.len(),
+                    Extraction::MAX_MEDIA_BYTES
+                ),
+            };
+        }
+        let digest = hash_bytes(&bytes);
+        let bytes_len = bytes.len() as u64;
+        if let Err(e) = store_blob(blobs, &digest, &bytes) {
+            return Outcome::Unavailable {
+                reason: format!("gdrive-mcp blob store: {e:#}"),
+            };
+        }
+        let kind = match mime.split('/').next() {
+            Some("image") => AttachmentKind::Image,
+            Some("audio") => AttachmentKind::Audio,
+            Some("video") => AttachmentKind::Video,
+            _ => AttachmentKind::Image,
+        };
+        extraction.attached.push(Attachment {
+            kind,
+            blob: digest,
+            bytes: bytes_len,
+            mime,
+            is_thumbnail: false,
+        });
+    }
+
+    match store_extraction(blobs, &extraction) {
+        Ok((md, json)) => Outcome::Triaged {
+            blob: Some(md),
+            blob_json: Some(json),
+        },
+        Err(e) => Outcome::Unavailable {
+            reason: format!("blob store: {e:#}"),
+        },
+    }
+}
+
+fn classify_mcp_gdrive_error(err: rmcp::ServiceError) -> Outcome {
+    let msg = err.to_string();
+    let lc = msg.to_ascii_lowercase();
+    if lc.contains("permission")
+        || lc.contains("unauthorized")
+        || lc.contains("forbidden")
+        || lc.contains("not authenticated")
+    {
+        return Outcome::NeedsAuth {
+            provider: "google_drive".into(),
+        };
+    }
+    if lc.contains("not found") || lc.contains("404") {
+        return Outcome::Dead {
+            reason: format!("gdrive-mcp: {msg}"),
+        };
+    }
+    Outcome::Unavailable {
+        reason: format!("gdrive-mcp: {msg}"),
+    }
+}
+
+/// Minimal base64 decoder. We avoid pulling in a dep for the one place
+/// in the codebase that needs it -- MCP `BlobResourceContents.blob` is
+/// always RFC 4648 standard base64 (no URL-safe variant).
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    const TABLE: [i8; 128] = {
+        let mut t = [-1i8; 128];
+        let mut i = 0u8;
+        while i < 26 {
+            t[(b'A' + i) as usize] = i as i8;
+            t[(b'a' + i) as usize] = (26 + i) as i8;
+            i += 1;
+        }
+        let mut j = 0u8;
+        while j < 10 {
+            t[(b'0' + j) as usize] = (52 + j) as i8;
+            j += 1;
+        }
+        t[b'+' as usize] = 62;
+        t[b'/' as usize] = 63;
+        t
+    };
+    let bytes: Vec<u8> = s
+        .bytes()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let unpadded: Vec<u8> = bytes.iter().copied().filter(|c| *c != b'=').collect();
+    let mut out = Vec::with_capacity(unpadded.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for c in unpadded {
+        let v = if (c as usize) < 128 {
+            TABLE[c as usize]
+        } else {
+            -1
+        };
+        if v < 0 {
+            return None;
+        }
+        buf = (buf << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod base64_tests {
+    use super::base64_decode;
+
+    #[test]
+    fn empty() {
+        assert_eq!(base64_decode(""), Some(Vec::new()));
+    }
+
+    #[test]
+    fn aligned() {
+        assert_eq!(base64_decode("Zm9vYmFy"), Some(b"foobar".to_vec()));
+    }
+
+    #[test]
+    fn pad1() {
+        assert_eq!(base64_decode("Zm9vYmE="), Some(b"fooba".to_vec()));
+    }
+
+    #[test]
+    fn pad2() {
+        assert_eq!(base64_decode("Zm9vYg=="), Some(b"foob".to_vec()));
+    }
+
+    #[test]
+    fn whitespace_tolerated() {
+        assert_eq!(base64_decode("Zm9v\nYmFy"), Some(b"foobar".to_vec()));
+        assert_eq!(base64_decode(" Zm9v YmFy "), Some(b"foobar".to_vec()));
+    }
+
+    #[test]
+    fn rejects_invalid_chars() {
+        assert!(base64_decode("Z!9v").is_none());
+    }
+
+    #[test]
+    fn binary_roundtrip() {
+        // 0x00..=0x09 encoded.
+        let raw: Vec<u8> = (0..=9u8).collect();
+        let encoded = "AAECAwQFBgcICQ==";
+        assert_eq!(base64_decode(encoded), Some(raw));
     }
 }
