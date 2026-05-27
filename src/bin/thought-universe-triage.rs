@@ -85,9 +85,20 @@ async fn main() -> Result<()> {
         .context("building reqwest client")?;
 
     let jina_key = std::env::var("JINA_API_KEY").ok().filter(|s| !s.is_empty());
-    if jina_key.is_some() {
-        eprintln!("triage: JINA_API_KEY present (fallback for rate-limit / payment failures)");
-    }
+
+    // Prereq banner -- ground truth for what fetchers will work this run.
+    // Same data the `t doctor` command shows, condensed into one line.
+    let prereqs = thoughts::doctor::check_all();
+    eprintln!("triage: prereqs: {}", thoughts::doctor::startup_summary(&prereqs));
+    eprintln!(
+        "triage: jina key: {}",
+        if jina_key.is_some() {
+            "present (fallback on rate-limit / payment)"
+        } else {
+            "absent (anonymous tier only)"
+        }
+    );
+
     let ctx = Ctx {
         client,
         max_backoff: Duration::from_secs(cli.max_backoff),

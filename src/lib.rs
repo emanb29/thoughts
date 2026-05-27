@@ -1,3 +1,5 @@
+pub mod doctor;
+
 use std::io;
 use std::path::{Path, PathBuf};
 

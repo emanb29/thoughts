@@ -41,6 +41,10 @@ enum Cmd {
         /// Optional ULID prefix to filter by.
         prefix: Option<String>,
     },
+    /// Check that external tools (gh, yt-dlp, ffmpeg) are installed and
+    /// authenticated. Prints status and OS-specific install suggestions
+    /// for anything missing.
+    Doctor,
 }
 
 #[derive(Copy, Clone, ValueEnum, Serialize)]
@@ -256,6 +260,53 @@ fn list(prefix: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Print the prereq report and OS-specific install suggestions for any
+/// missing tools.
+fn doctor() -> Result<()> {
+    use thoughts::doctor::{check_all, detect_os, install_suggestions, os_label, PrereqStatus};
+
+    let prereqs = check_all();
+    let os = detect_os();
+
+    println!("Prereqs:");
+    for p in &prereqs {
+        let glyph = p.status.glyph();
+        let version = p.version.as_deref().unwrap_or("");
+        let note = match &p.status {
+            PrereqStatus::Present => p
+                .note
+                .as_deref()
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            PrereqStatus::Missing => "not found".into(),
+            PrereqStatus::Problem(s) => s.clone(),
+        };
+        println!("  {glyph} {:<8} {:<32} {note}", p.name, version);
+        println!("    {}", p.purpose);
+    }
+
+    let missing: Vec<_> = prereqs
+        .iter()
+        .filter(|p| !p.status.is_ok())
+        .collect();
+
+    if missing.is_empty() {
+        println!();
+        println!("All prereqs ready.");
+        return Ok(());
+    }
+
+    println!();
+    println!("Suggested install for missing tools ({} detected):", os_label(os));
+    for p in &missing {
+        println!("  {}:", p.name);
+        for line in install_suggestions(p.name, os) {
+            println!("    {line}");
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     color_eyre::install()?;
     let cli = Cli::parse();
@@ -267,5 +318,6 @@ fn main() -> Result<()> {
             note,
         } => add(target, source, origin, note),
         Cmd::List { prefix } => list(prefix),
+        Cmd::Doctor => doctor(),
     }
 }
