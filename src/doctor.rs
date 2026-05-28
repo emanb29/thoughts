@@ -362,10 +362,11 @@ pub fn install_suggestions(name: &str, os: Os) -> Vec<String> {
             vec![
                 format!("{node_install}  # for `npx`"),
                 "first-time auth: npx -y @modelcontextprotocol/server-gdrive auth  # interactive OAuth".into(),
-                "enable in daemon: THOUGHTS_MCP_GDRIVE=1 thought-universe-triage  (off by default)".into(),
-                "NOTE: @modelcontextprotocol/server-gdrive is deprecated upstream. The integration".into(),
-                "uses the MCP resources API (gdrive:///<file_id>), so any compatible server works.".into(),
-                "Override the spawn command with THOUGHTS_MCP_GDRIVE_CMD=\"...\" if you swap servers.".into(),
+                "the daemon attempts MCP by default; auth failure silently falls back to public-export.".into(),
+                "opt out: THOUGHTS_MCP_GDRIVE=0  (forces the public-export path)".into(),
+                "swap servers: THOUGHTS_MCP_GDRIVE_CMD=\"<command and args>\"".into(),
+                "NOTE: @modelcontextprotocol/server-gdrive is deprecated upstream. Integration uses".into(),
+                "the standard MCP resources API (gdrive:///<file_id>), so any compatible server works.".into(),
             ]
         }
         _ => vec![],

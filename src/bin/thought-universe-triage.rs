@@ -114,14 +114,19 @@ async fn main() -> Result<()> {
     let yt_dlp_mode = thoughts::doctor::yt_dlp_mode();
 
     let mcp_gdrive = match resolve_gdrive_mcp_cmd() {
-        None => None,
+        None => {
+            eprintln!("triage: gdrive-mcp: opted out (THOUGHTS_MCP_GDRIVE=0); using public-export path");
+            None
+        }
         Some(argv) => match spawn_gdrive_mcp(&argv).await {
             Ok(svc) => {
                 eprintln!("triage: gdrive-mcp: connected ({})", argv.join(" "));
                 Some(std::sync::Arc::new(svc))
             }
             Err(e) => {
-                eprintln!("triage: gdrive-mcp: disabled ({e})");
+                eprintln!(
+                    "triage: gdrive-mcp: falling back to public-export path ({e})"
+                );
                 None
             }
         },
@@ -1845,20 +1850,30 @@ mod gdrive_tests {
 // ---------------------------------------------------------------------------
 
 /// Resolve which command the daemon should spawn for the Drive MCP server,
-/// based on env vars:
+/// based on env vars. **MCP is preferred by default** -- on every daemon
+/// startup we try to spawn the server. If it can't be reached (npx missing,
+/// OAuth credentials not set up, server crashes during initialize), the
+/// caller catches that failure and the daemon silently falls back to the
+/// public-export gdrive path.
 ///
 /// - `THOUGHTS_MCP_GDRIVE_CMD`: full argv as whitespace-separated tokens.
-///   When set (non-empty), the daemon uses exactly this. Lets you point at
-///   any compatible MCP server -- the upstream
-///   `@modelcontextprotocol/server-gdrive` is *deprecated*, so a community
+///   When set (non-empty), this is what the daemon spawns. Lets you point
+///   at any compatible MCP server -- the upstream
+///   `@modelcontextprotocol/server-gdrive` is *deprecated* and a community
 ///   replacement is the future-proof option.
-/// - `THOUGHTS_MCP_GDRIVE`: opt-in flag for the legacy default. Values `1`,
-///   `true`, `yes` (case-insensitive) enable with
-///   `npx -y @modelcontextprotocol/server-gdrive`. Anything else (including
-///   unset) leaves MCP off.
+/// - `THOUGHTS_MCP_GDRIVE`: opt-OUT switch. Values `0`, `false`, `no`,
+///   `off` (case-insensitive) disable MCP entirely so Drive URLs always go
+///   through the public-export path. Any other value (including unset)
+///   keeps the default of "try MCP first."
 ///
-/// Returns `Some(argv)` to spawn, or `None` to skip MCP entirely.
+/// Returns `Some(argv)` to attempt spawning, or `None` to skip MCP entirely.
 fn resolve_gdrive_mcp_cmd() -> Option<Vec<String>> {
+    let flag = std::env::var("THOUGHTS_MCP_GDRIVE")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(flag.as_str(), "0" | "false" | "no" | "off") {
+        return None;
+    }
     if let Ok(s) = std::env::var("THOUGHTS_MCP_GDRIVE_CMD")
         && !s.trim().is_empty()
     {
@@ -1867,17 +1882,11 @@ fn resolve_gdrive_mcp_cmd() -> Option<Vec<String>> {
             return Some(argv);
         }
     }
-    let flag = std::env::var("THOUGHTS_MCP_GDRIVE")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if matches!(flag.as_str(), "1" | "true" | "yes") {
-        return Some(vec![
-            "npx".into(),
-            "-y".into(),
-            "@modelcontextprotocol/server-gdrive".into(),
-        ]);
-    }
-    None
+    Some(vec![
+        "npx".into(),
+        "-y".into(),
+        "@modelcontextprotocol/server-gdrive".into(),
+    ])
 }
 
 /// Spawn the configured Drive MCP server and complete the JSON-RPC
