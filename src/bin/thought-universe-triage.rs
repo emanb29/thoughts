@@ -976,38 +976,38 @@ async fn fetch_ytdlp(ctx: &Ctx, url: &str, blobs: &Path, provider: &'static str)
 /// Shell out to yt-dlp (or `uvx yt-dlp`) and capture the
 /// `--dump-single-json --skip-download` JSON dump. Errors are mapped
 /// into Outcomes here -- the caller just propagates.
+/// Build the argv (program + args) for the yt-dlp metadata dump. Pure --
+/// no process spawn -- so the command shape is unit-testable. The
+/// `Unavailable` mode yields an empty vec; callers guard against it before
+/// reaching here (see `fetch_ytdlp`).
+fn ytdlp_metadata_argv(mode: thoughts::doctor::YtDlpMode, url: &str) -> Vec<String> {
+    use thoughts::doctor::YtDlpMode;
+    const FLAGS: [&str; 4] = [
+        "--dump-single-json",
+        "--skip-download",
+        "--no-warnings",
+        "--no-call-home",
+    ];
+    let mut argv: Vec<String> = match mode {
+        YtDlpMode::Direct => vec!["yt-dlp".into()],
+        YtDlpMode::Uvx => vec!["uvx".into(), "yt-dlp".into()],
+        YtDlpMode::Unavailable => return Vec::new(),
+    };
+    argv.extend(FLAGS.iter().map(|s| s.to_string()));
+    argv.push(url.to_string());
+    argv
+}
+
 async fn run_ytdlp_metadata(
     mode: thoughts::doctor::YtDlpMode,
     url: &str,
 ) -> std::result::Result<Vec<u8>, Outcome> {
-    use thoughts::doctor::YtDlpMode;
-
-    let mut cmd = match mode {
-        YtDlpMode::Direct => {
-            let mut c = tokio::process::Command::new("yt-dlp");
-            c.args([
-                "--dump-single-json",
-                "--skip-download",
-                "--no-warnings",
-                "--no-call-home",
-                url,
-            ]);
-            c
-        }
-        YtDlpMode::Uvx => {
-            let mut c = tokio::process::Command::new("uvx");
-            c.args([
-                "yt-dlp",
-                "--dump-single-json",
-                "--skip-download",
-                "--no-warnings",
-                "--no-call-home",
-                url,
-            ]);
-            c
-        }
-        YtDlpMode::Unavailable => unreachable!(),
-    };
+    let argv = ytdlp_metadata_argv(mode, url);
+    let (program, args) = argv
+        .split_first()
+        .expect("ytdlp argv is non-empty for runnable modes");
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
 
     let output = match cmd.output().await {
         Ok(o) => o,
@@ -1867,14 +1867,19 @@ mod gdrive_tests {
 ///   keeps the default of "try MCP first."
 ///
 /// Returns `Some(argv)` to attempt spawning, or `None` to skip MCP entirely.
-fn resolve_gdrive_mcp_cmd() -> Option<Vec<String>> {
-    let flag = std::env::var("THOUGHTS_MCP_GDRIVE")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if matches!(flag.as_str(), "0" | "false" | "no" | "off") {
+/// Pure resolution of the gdrive MCP command from its two inputs: the
+/// `THOUGHTS_MCP_GDRIVE` opt-out flag and the optional
+/// `THOUGHTS_MCP_GDRIVE_CMD` override. Split out from env reading so the
+/// precedence (opt-out > custom > default) is unit-testable without
+/// mutating process environment.
+///
+/// Returns `None` when explicitly opted out, the parsed custom argv when a
+/// non-blank override is set, otherwise the default npx invocation.
+fn resolve_gdrive_mcp_cmd_from(flag: &str, custom_cmd: Option<&str>) -> Option<Vec<String>> {
+    if matches!(flag.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off") {
         return None;
     }
-    if let Ok(s) = std::env::var("THOUGHTS_MCP_GDRIVE_CMD")
+    if let Some(s) = custom_cmd
         && !s.trim().is_empty()
     {
         let argv: Vec<String> = s.split_whitespace().map(str::to_owned).collect();
@@ -1887,6 +1892,12 @@ fn resolve_gdrive_mcp_cmd() -> Option<Vec<String>> {
         "-y".into(),
         "@modelcontextprotocol/server-gdrive".into(),
     ])
+}
+
+fn resolve_gdrive_mcp_cmd() -> Option<Vec<String>> {
+    let flag = std::env::var("THOUGHTS_MCP_GDRIVE").unwrap_or_default();
+    let custom = std::env::var("THOUGHTS_MCP_GDRIVE_CMD").ok();
+    resolve_gdrive_mcp_cmd_from(&flag, custom.as_deref())
 }
 
 /// Spawn the configured Drive MCP server and complete the JSON-RPC
@@ -2392,5 +2403,150 @@ mod triage_logic_tests {
             classify_gh_failure(&gh_ref, GhRun::NotFound("404".into())),
             Outcome::Unavailable { .. }
         ));
+    }
+
+    // ---- yt-dlp command construction ------------------------------------
+    // Design decision: metadata is fetched with --dump-single-json
+    // --skip-download (no actual media download), via `yt-dlp` directly or
+    // `uvx yt-dlp` as a fallback; the target URL is always the last arg.
+    #[test]
+    fn ytdlp_argv_direct_invokes_yt_dlp_with_metadata_flags() {
+        use thoughts::doctor::YtDlpMode;
+        let argv = ytdlp_metadata_argv(YtDlpMode::Direct, "https://youtu.be/x");
+        assert_eq!(
+            argv,
+            vec![
+                "yt-dlp",
+                "--dump-single-json",
+                "--skip-download",
+                "--no-warnings",
+                "--no-call-home",
+                "https://youtu.be/x",
+            ]
+        );
+    }
+
+    #[test]
+    fn ytdlp_argv_uvx_prefixes_uvx_yt_dlp() {
+        use thoughts::doctor::YtDlpMode;
+        let argv = ytdlp_metadata_argv(YtDlpMode::Uvx, "https://youtu.be/x");
+        assert_eq!(argv[0], "uvx");
+        assert_eq!(argv[1], "yt-dlp");
+        assert_eq!(argv.last().unwrap(), "https://youtu.be/x");
+        // Same metadata flags as the direct path, just shifted by one.
+        assert!(argv.contains(&"--dump-single-json".to_string()));
+        assert!(argv.contains(&"--skip-download".to_string()));
+    }
+
+    #[test]
+    fn ytdlp_argv_unavailable_is_empty() {
+        use thoughts::doctor::YtDlpMode;
+        assert!(ytdlp_metadata_argv(YtDlpMode::Unavailable, "https://youtu.be/x").is_empty());
+    }
+
+    // ---- yt-dlp stderr classification -----------------------------------
+    // Design decision: yt-dlp failures map to the same triage outcomes as
+    // other fetchers -- auth walls -> NeedsAuth, gone -> Dead, extractor
+    // breakage / unknown -> retryable Unavailable.
+    #[test]
+    fn classify_ytdlp_stderr_auth_walls_need_auth() {
+        let url = "https://youtu.be/x";
+        for msg in [
+            "ERROR: Private video. Sign in if you've been granted access",
+            "ERROR: Sign in to confirm your age",
+            "ERROR: This video is members-only",
+            "ERROR: Video not available in your country",
+        ] {
+            assert!(
+                matches!(classify_ytdlp_stderr(msg, url), Outcome::NeedsAuth { .. }),
+                "expected NeedsAuth for {msg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_ytdlp_stderr_gone_is_dead() {
+        let url = "https://youtu.be/x";
+        for msg in [
+            "ERROR: Video unavailable. This video has been removed",
+            "ERROR: HTTP Error 404: Not Found",
+        ] {
+            assert!(
+                matches!(classify_ytdlp_stderr(msg, url), Outcome::Dead { .. }),
+                "expected Dead for {msg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_ytdlp_stderr_extractor_breakage_is_unavailable() {
+        let url = "https://youtu.be/x";
+        assert!(matches!(
+            classify_ytdlp_stderr("ERROR: Unable to extract player response", url),
+            Outcome::Unavailable { .. }
+        ));
+        // Unknown failures also retry rather than dying permanently.
+        assert!(matches!(
+            classify_ytdlp_stderr("ERROR: some brand new yt-dlp message", url),
+            Outcome::Unavailable { .. }
+        ));
+    }
+
+    // ---- gdrive MCP command resolution ----------------------------------
+    // Design decision: gdrive MCP is opt-out (default on); an explicit
+    // THOUGHTS_MCP_GDRIVE_CMD overrides the default npx invocation;
+    // precedence is opt-out > custom > default.
+    #[test]
+    fn gdrive_cmd_opt_out_values_disable() {
+        for flag in ["0", "false", "no", "off", "OFF", "Off"] {
+            assert_eq!(resolve_gdrive_mcp_cmd_from(flag, None), None, "flag {flag:?}");
+        }
+    }
+
+    #[test]
+    fn gdrive_cmd_defaults_to_npx_when_on_and_no_override() {
+        for flag in ["", "1", "on", "true", "yes"] {
+            assert_eq!(
+                resolve_gdrive_mcp_cmd_from(flag, None),
+                Some(vec![
+                    "npx".to_string(),
+                    "-y".to_string(),
+                    "@modelcontextprotocol/server-gdrive".to_string(),
+                ]),
+                "flag {flag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gdrive_cmd_custom_override_is_parsed_into_argv() {
+        assert_eq!(
+            resolve_gdrive_mcp_cmd_from("", Some("my-server --port 7 --flag")),
+            Some(vec![
+                "my-server".to_string(),
+                "--port".to_string(),
+                "7".to_string(),
+                "--flag".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn gdrive_cmd_blank_override_falls_back_to_default() {
+        // Whitespace-only or empty override is ignored, not treated as a
+        // command with zero args.
+        let default = Some(vec![
+            "npx".to_string(),
+            "-y".to_string(),
+            "@modelcontextprotocol/server-gdrive".to_string(),
+        ]);
+        assert_eq!(resolve_gdrive_mcp_cmd_from("", Some("   ")), default);
+        assert_eq!(resolve_gdrive_mcp_cmd_from("", Some("")), default);
+    }
+
+    #[test]
+    fn gdrive_cmd_opt_out_beats_custom_override() {
+        // Precedence: opt-out wins even if a custom command is also set.
+        assert_eq!(resolve_gdrive_mcp_cmd_from("off", Some("my-server")), None);
     }
 }
