@@ -1,189 +1,158 @@
 # thoughts
 
-A personal "memory pool" for shower-thoughts and ideas. Drop a thought in,
-let an agent figure out what to do with it later.
+A personal capture-and-triage system for shower-thoughts, links, and files.
+Drop something in; let an agent figure out what to do with it later.
 
-## Concepts
+The unit of capture is a **molecule**. The whole corpus is the **thought
+universe**.
 
-The whole system is the **thought universe**. The unit of capture is a
-**molecule** — one captured thought as it arrived (a string, a URL, a file).
-Triage may later decompose a molecule into finer-grained **atoms** (claims,
-quotes, distinct ideas in a longer page), or synthesize multiple molecules
-into a concept page.
+## Quick start
+
+```sh
+cargo build --release
+export PATH="$(pwd)/target/release:$PATH"
+
+t add "shower thought about caching"
+t add https://example.com/article
+t add tokio-rs/tokio#5234
+t add --source file ./paper.pdf
+
+t ls                            # see what you've captured
+thought-universe-triage --once  # process the inbox now
+```
+
+By default everything lives under `~/thoughts/`. Override with
+`THOUGHTS_DIR`.
+
+## Capture — `t add`
+
+```sh
+t add "plain text shower thought"
+t add https://example.com/article             # URL — fetched by the daemon
+t add tokio-rs/tokio#5234                     # GitHub issue / PR shorthand
+t add https://docs.google.com/document/d/...  # Google Doc
+t add --source file ./paper.pdf               # local file
+t add --source file ./paper.pdf --note "section 3 is the interesting bit"
+echo "from a pipe" | t add                    # stdin
+```
+
+URL fetching is deferred to the triage daemon — `t add` just records the
+URL. File captures are stored immediately so the molecule is
+self-contained.
+
+## Inspect — `t ls`
+
+```sh
+t ls                # newest first, one line per molecule
+t list              # alias for `ls`
+t ls <prefix>       # filter by ULID prefix
+```
+
+For the full body, `cat $THOUGHTS_DIR/inbox/<ULID>.md`. Molecules are
+plain markdown with YAML frontmatter — readable in any editor.
+
+## Setup — `t doctor` and `t auth-all`
+
+```sh
+t doctor       # status + install hints for external tools
+t auth-all     # interactive auth for every tool that needs it
+```
+
+`t doctor` is read-only — it tells you which external dependencies (`gh`,
+`yt-dlp` or `uv`, `ffmpeg`, `npx` for the Drive MCP server) are installed
+and authenticated, with OS-specific install commands for anything missing.
+
+`t auth-all` runs each tool's auth flow sequentially. Already-authenticated
+tools are skipped.
+
+## Triage — `thought-universe-triage`
+
+```sh
+thought-universe-triage                  # 60s tick, loops forever
+thought-universe-triage --once           # single pass, exit
+thought-universe-triage --interval 30 --max-attempts 5 --max-backoff 1800
+```
+
+`Ctrl-C` shuts down cleanly. Run it as a background service for hands-off
+operation, or invoke `--once` from cron / launchd.
+
+## What you'll see in `t ls`
+
+Each molecule has a state:
+
+| state         | meaning                                                       |
+|---------------|---------------------------------------------------------------|
+| `raw`         | freshly captured, not yet processed                           |
+| `triaged`     | processed successfully                                        |
+| `needs_auth`  | gated by credentials; the `provider:` field identifies which  |
+| `unavailable` | transient failure, retrying with backoff                      |
+| `dead`        | permanently failed (404, malformed, or retry budget exhausted)|
+
+## Supported sources
+
+URLs are auto-routed based on host:
+
+- **GitHub** issues and PRs — plus the `owner/repo#N` shorthand in `t add`
+- **Google Drive** — Docs, Sheets, Slides, files. Public sharing works
+  without setup; private content requires `t auth-all` to authorize the
+  Drive MCP server
+- **Video / social** — YouTube, TikTok, Instagram, Facebook, Twitter/X,
+  Vimeo, Twitch, Reddit video, SoundCloud, Apple Podcasts, Spotify
+- **Anything else** — read as a generic web page
+
+Plain text and files (`--source file`) are captured as-is.
 
 ## Layout
 
-| Path                          | What lives there                                    |
-|-------------------------------|-----------------------------------------------------|
-| `$THOUGHTS_DIR/inbox/`              | freshly captured molecules awaiting triage          |
-| `$THOUGHTS_DIR/universe/blobs/`     | content-addressed blob store (`<sha256>` filenames) |
-| `$THOUGHTS_DIR/universe/molecules/` | (future) triaged molecules                          |
+| Path                                | What lives there                   |
+|-------------------------------------|------------------------------------|
+| `$THOUGHTS_DIR/inbox/`              | freshly captured molecules         |
+| `$THOUGHTS_DIR/universe/blobs/`     | content-addressed blob store       |
+| `$THOUGHTS_DIR/universe/molecules/` | triaged molecules (future)         |
 
-By default, `$THOUGHTS_DIR` is `$HOME/thoughts`
+## Environment
 
-## Binaries
+| Variable                  | Purpose                                                 |
+|---------------------------|---------------------------------------------------------|
+| `THOUGHTS_DIR`            | Data root (default `$HOME/thoughts`)                    |
+| `JINA_API_KEY`            | Optional Jina Reader key for higher rate limits         |
+| `THOUGHTS_MCP_GDRIVE`     | Set to `0` to disable the Drive MCP path                |
+| `THOUGHTS_MCP_GDRIVE_CMD` | Override the Drive MCP server spawn command             |
 
-- **`t`** — the capture CLI. Terse on purpose; it's what you reach for to drop
-  a thought into your thought universe.
-- **`thought-universe-triage`** — the background daemon. Runs periodically to triage your inbox.
+## Cost
 
-Build with `cargo build --release`; binaries land in `target/release/`.
+The shipped feature set is **free to run**. Every fetcher uses either a
+local tool or a free anonymous tier:
 
-## Capture (`t`)
+- GitHub via your existing `gh` install — free
+- Google Drive via the MCP server — free (uses your Google account)
+- Video / social via `yt-dlp` — free
+- Generic web pages via [Jina Reader](https://jina.ai/reader/)'s
+  anonymous tier — free up to 20 requests / minute. Set
+  `JINA_API_KEY=jina_...` (1M free tokens on signup) for higher rate
+  limits or paid usage.
 
-```sh
-t add "shower thought about caching"          # plain text -> source=manual
-t add https://example.com/article             # auto-detects -> source=url
-t add https://example.com/x --note "why I saved this"
-t add --source file ./paper.pdf               # hashes + copies to pool/blobs
-t add --source file ./paper.pdf --note "section 3 is the interesting bit"
-echo "from a pipe" | t add                    # stdin if no positional
-```
+Planned future tiers introduce optional LLM-powered processing:
 
-Every capture writes a [ULID](https://github.com/ulid/spec)-named markdown file with YAML frontmatter to
-`$THOUGHTS_DIR/inbox/<ULID>.md`. URL fetching is **deferred to the daemon**;
-file captures hash immediately so the molecule is self-contained.
+| Tier | Cadence            | Model     | Rough cost                       |
+|------|--------------------|-----------|----------------------------------|
+| 0    | every tick         | none      | $0 — what ships today            |
+| 1    | once per molecule  | Haiku 4.5 | ~$0.003 per molecule             |
+| 2    | weekly batch       | Sonnet    | bounded by corpus, not capture   |
 
-## Inspect (`t`)
+Embeddings, when added, run locally — no API cost.
 
-```sh
-t ls                         # newest first, one line per molecule
-t list                       # alias for `ls`
-t ls <prefix>                # filter by ULID prefix (one match or many)
-```
-
-For full molecule detail, just `cat $THOUGHTS_DIR/inbox/<ULID>.md` — the
-file format is plain markdown with YAML frontmatter.
-
-## Setup (`t`)
-
-```sh
-t doctor                     # diagnose: which external tools are installed + authed
-t auth-all                   # interactively auth every dependency that needs it
-                             #   (currently gh + Google Drive MCP server)
-                             #   already-authed tools are skipped
-```
-
-`t doctor` is read-only diagnostic — version, auth state, and OS-specific
-install hints for anything missing. `t auth-all` is the "do the rest of the
-setup" companion — it shells out to each tool's own auth subcommand
-sequentially, inheriting stdio so you can interact directly. Browser
-opening is delegated to each tool, with a platform-aware `open_url` helper
-(`open` on macOS, `xdg-open` on Linux, `wslview`/`cmd.exe` on WSL, `start`
-on Windows) available for any future tools that just print a URL.
-
-## Triage daemon (`thought-universe-triage`)
-
-A long-lived tokio process that polls `inbox/` + `pool/molecules/` and
-classifies each `raw` molecule. Currently does Tier 0 work only (mechanical,
-no LLM).
-
-```sh
-thought-universe-triage                       # default 60s tick, loops forever
-thought-universe-triage --once                # single tick, exits
-thought-universe-triage --interval 30 --max-backoff 1800 --fetch-timeout 60
-```
-
-`Ctrl-C` shuts down cleanly.
-
-### State machine
-
-| state         | meaning                                                                                                                          |
-|---------------|----------------------------------------------------------------------------------------------------------------------------------|
-| `raw`         | freshly captured, never attempted                                                                                                |
-| `triaged`     | fetch + mechanical processing succeeded                                                                                          |
-| `needs_auth`  | gated by credentials; tagged with `provider:` so refreshing one cred set unblocks every molecule for that provider               |
-| `unavailable` | transient or ambiguous failure (5xx, timeout, Jina 451). Retries with backoff; tracks `attempts` and `first_attempt_at`          |
-| `dead`        | either an explicit "gone" signal (direct 404/410), a malformed molecule, or `unavailable` exhausted its `--max-attempts` budget  |
-
-Retry schedule for `unavailable`: `10min × 2^(attempts-1)`, capped at
-`--max-backoff` (default 24h). Default `--max-attempts` is 8, giving each
-URL roughly 2 days of intermittent retries before being declared dead.
-Dead molecules keep `attempts` and `first_attempt_at` for forensics so
-you can tell at-a-glance whether something died on first contact or
-exhausted a real retry budget.
-
-### Fetcher dispatch (current + planned)
-
-- **[gh CLI](https://cli.github.com/)** for `github.com/<owner>/<repo>/(issues|pull)/<N>`.
-  Uses your local `gh auth login`, so private repos work transparently.
-  Output stores the issue/PR header (title, state, author, labels) plus the
-  body. URL paths other than `/issues/N` or `/pull/N` (repo roots,
-  discussions, commits, blob views) fall through to Jina.
-- **Google Drive** for `docs.google.com/{document,spreadsheets,presentation}/d/<ID>`
-  and `drive.google.com/file/d/<ID>` (plus the `open?id=<ID>` alias). Two
-  paths, with MCP preferred when configured:
-  - **MCP** (`gdrive-mcp`): handles public *and* private content via a
-    long-lived child-process MCP server. **Preferred by default** — the
-    daemon attempts the spawn on every startup. First-time OAuth handshake
-    required (run `npx -y @modelcontextprotocol/server-gdrive auth` once).
-    Once authed, MCP carries every subsequent Drive fetch. If the spawn
-    or initialize fails for any reason (no `npx`, no creds, server
-    crash), the daemon silently falls back to the public-export path
-    and logs which path it ended up on. Opt out entirely with
-    `THOUGHTS_MCP_GDRIVE=0`. Override the spawn command with
-    `THOUGHTS_MCP_GDRIVE_CMD="..."` to swap to a different MCP server
-    (the upstream reference is deprecated but still functional). Built on
-    Anthropic's [`rmcp`](https://crates.io/crates/rmcp) Rust SDK; the
-    server is spawned once and kept warm for the daemon's lifetime.
-  - **Public-export fallback** (`gdrive`): used when MCP is opted out or
-    unavailable. No auth, uses Google's `/export?format=...` endpoints.
-    Public-share-link content only; private content →
-    `needs_auth(google_drive)`.
-  Google Docs come back as markdown, Sheets as CSV, Slides as PDF
-  (stored as attached). Folder URLs fall through to Jina.
-- **`yt-dlp`** (direct or `uvx` fallback) for video / social / audio
-  hosts: youtube, tiktok, instagram, facebook, twitter/x, vimeo, twitch,
-  v.redd.it, soundcloud, apple_podcasts, spotify (metadata-only). Pulls
-  metadata + captions (VTT → plain text) + thumbnails (<2 MB).
-- **[Jina Reader](https://jina.ai/reader/)** for everything else. Returns
-  LLM-ready markdown (title, source URL, published time, extracted body).
-  Anonymous first; falls back to the API key on rate-limit (429) or payment
-  (402) responses to preserve the key's token quota.
-
-#### Capture shortcuts
-
-`t add` accepts the canonical GitHub reference shorthand and expands it:
-
-```sh
-t add tokio-rs/tokio#5234            # -> source=url, origin=https://github.com/tokio-rs/tokio/issues/5234
-```
-
-The original `owner/repo#N` form is preserved in the molecule body. The
-triage daemon normalizes via `/issues/N`; if the number is actually a PR,
-the dispatch automatically falls back to `gh pr view`.
-
-Set `JINA_API_KEY=jina_...` to enable the fallback. Without it, the daemon
-runs on Jina's anonymous tier (20 RPM), which is plenty for personal capture
-rates. Get a free key at https://jina.ai/reader/.
-
-Failed-on-auth URLs get a provider tag (`google_drive`, `github_private`,
-`tiktok`, `facebook`, or falls back to the bare host).
-
-> Caveat: Jina returns HTTP 451 for any upstream 4xx/5xx it can't extract
-> from, which collapses real 404s and transient 503s into the same response.
-> The daemon routes 451 to `unavailable` (not `dead`), so genuinely transient
-> failures recover within the retry budget while real 404s eventually flow
-> through to `dead` after `--max-attempts`.
-
-## Cost model (planned)
-
-| Tier | Cadence            | Model       | Cost shape                       |
-|------|--------------------|-------------|----------------------------------|
-| 0    | Every tick         | none        | $0 — fetch / hash / classify     |
-| 1    | Once per molecule  | Haiku 4.5   | ~$0.003 per molecule             |
-| 2    | Weekly batch       | Sonnet      | bounded by corpus, not capture   |
-
-Embeddings (when added) run locally via `fastembed-rs` or `candle` — no API.
-
-## Status
+## Roadmap
 
 | Thread                                                 | Status      |
 |--------------------------------------------------------|-------------|
 | `t add` for text / URL / file                          | done        |
+| GitHub, Google Drive (public + MCP), yt-dlp, Jina      | done        |
 | `t ls` / `t list` with optional prefix filter          | done        |
-| Triage daemon (Tier 0)                                 | done        |
-| Tier 1 (Haiku atom extraction)                         | not started |
-| File moves `inbox/` → `pool/molecules/` on `triaged`   | not started |
-| `t auth refresh <provider>` re-triage trigger          | not started |
-| Local embeddings for link-candidate retrieval          | not started |
+| `t doctor` and `t auth-all`                            | done        |
+| Triage daemon with retry budget                        | done        |
+| Tier 1 (Haiku per-molecule atom extraction)            | planned     |
+| File moves `inbox/` → `universe/molecules/` on triage  | planned     |
+| `t auth refresh <provider>` re-triage trigger          | planned     |
+| Local embeddings for link-candidate retrieval          | planned     |
+| Gmail / Calendar MCP integrations                      | planned     |
