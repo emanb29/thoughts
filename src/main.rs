@@ -5,8 +5,9 @@ use eyre::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use thoughts::{
-    Molecule, Parsed, blobs_dir, copy_to_blob, now_rfc3339_seconds, parse_molecule,
-    scan_molecules, thoughts_dir, write_molecule,
+    Molecule, Parsed, blobs_dir, copy_to_blob, gdrive_credentials_path, gdrive_oauth_keys_path,
+    gdrive_refresh_token_valid, now_rfc3339_seconds, parse_molecule, scan_molecules, thoughts_dir,
+    write_molecule,
 };
 use ulid::Ulid;
 
@@ -314,9 +315,9 @@ fn doctor() -> Result<()> {
 
 /// Run each known auth flow sequentially, inheriting stdio so the user
 /// can interact with each tool directly. Tools that are already authed
-/// are skipped (gh's `auth status` check makes this reliable; the
-/// gdrive-mcp server's `auth` subcommand is itself idempotent so we
-/// always run it and let it short-circuit).
+/// are skipped: gh via `auth status`; gdrive via a refresh_token probe
+/// against Google's token endpoint pinned to the Drive scope (the
+/// reference server's `auth` subcommand is NOT idempotent on its own).
 fn auth_all() -> Result<()> {
     use std::process::Command;
 
@@ -339,19 +340,89 @@ fn auth_all() -> Result<()> {
     println!();
 
     // --- gdrive-mcp -------------------------------------------------------
-    // The legacy reference server's `auth` subcommand is idempotent (re-runs
-    // are safe and short-circuit when creds are already fresh), so we don't
-    // try to predict whether it's needed -- we just run it and let it
-    // decide. The npm package is downloaded into the user's npx cache; the
-    // server then opens a browser itself (or prints a URL we'd want to
-    // hand to `doctor::open_url` if the server didn't).
-    println!("→ gdrive-mcp: launching `npx -y @modelcontextprotocol/server-gdrive auth`");
-    match Command::new("npx")
-        .args(["-y", "@modelcontextprotocol/server-gdrive", "auth"])
-        .status()
-    {
-        Ok(s) if s.success() => ran += 1,
-        Ok(_) | Err(_) => failed.push("gdrive-mcp"),
+    // The legacy reference server's `auth` subcommand is NOT idempotent --
+    // it unconditionally relaunches the interactive browser flow even when
+    // a valid refresh_token already exists on disk. We enforce idempotence
+    // ourselves: if we already have credentials that survive a refresh
+    // against the required Drive scope, skip the npx call entirely.
+    //
+    // The server needs a GCP OAuth client JSON to even start the flow.
+    // By default it looks for `gcp-oauth.keys.json` alongside its own
+    // install dir (inside the npx cache, which is volatile), so we
+    // redirect both the keys path and the credentials cache to a stable
+    // location under `$THOUGHTS_DIR/.gdrive/` via the server's documented
+    // env vars.
+    let keys_path = gdrive_oauth_keys_path();
+    let creds_path = gdrive_credentials_path();
+    if !keys_path.exists() {
+        // Both URLs are project-scoped; without a selected project the user
+        // lands in GCP's project picker first, which is the right next step
+        // anyway. We pop them in browser order so the visible tab is the
+        // OAuth-client form.
+        const DRIVE_API_URL: &str =
+            "https://console.cloud.google.com/apis/library/drive.googleapis.com";
+        const OAUTH_CLIENT_URL: &str =
+            "https://console.cloud.google.com/apis/credentials/oauthclient";
+        if let Some(parent) = keys_path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("    (warning: could not create {}: {e})", parent.display());
+            }
+        }
+        println!("✗ gdrive-mcp: OAuth client JSON not found at {}", keys_path.display());
+        println!("    Opening GCP Console in your browser:");
+        println!("      • Drive API enable:    {DRIVE_API_URL}");
+        println!("      • OAuth client create: {OAUTH_CLIENT_URL}  (Application type: Desktop app)");
+        thoughts::doctor::open_url(DRIVE_API_URL);
+        thoughts::doctor::open_url(OAUTH_CLIENT_URL);
+        println!("    Download the client JSON and save it as:");
+        println!("        {}", keys_path.display());
+        println!("    Then re-run `t auth-all`.");
+        println!("    Skipping gdrive-mcp for now.");
+        failed.push("gdrive-mcp");
+    } else if creds_path.exists() {
+        // Idempotence guard: probe the cached refresh_token against
+        // Google's token endpoint, pinning the request to the scope the
+        // server requires. If it returns a working access token, we know
+        // the next daemon spawn will succeed and there's nothing for the
+        // user to do.
+        match gdrive_refresh_token_valid() {
+            Ok(()) => {
+                println!("✓ gdrive-mcp: cached credentials valid for {} ({}), skipping",
+                    thoughts::GDRIVE_REQUIRED_SCOPE, creds_path.display());
+                skipped += 1;
+            }
+            Err(reason) => {
+                println!("→ gdrive-mcp: cached creds rejected ({reason}); re-running auth");
+                if let Some(parent) = creds_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match Command::new("npx")
+                    .args(["-y", "@modelcontextprotocol/server-gdrive", "auth"])
+                    .env("GDRIVE_OAUTH_PATH", &keys_path)
+                    .env("GDRIVE_CREDENTIALS_PATH", &creds_path)
+                    .status()
+                {
+                    Ok(s) if s.success() => ran += 1,
+                    Ok(_) | Err(_) => failed.push("gdrive-mcp"),
+                }
+            }
+        }
+    } else {
+        if let Some(parent) = creds_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        println!("→ gdrive-mcp: launching `npx -y @modelcontextprotocol/server-gdrive auth`");
+        println!("    GDRIVE_OAUTH_PATH={}", keys_path.display());
+        println!("    GDRIVE_CREDENTIALS_PATH={}", creds_path.display());
+        match Command::new("npx")
+            .args(["-y", "@modelcontextprotocol/server-gdrive", "auth"])
+            .env("GDRIVE_OAUTH_PATH", &keys_path)
+            .env("GDRIVE_CREDENTIALS_PATH", &creds_path)
+            .status()
+        {
+            Ok(s) if s.success() => ran += 1,
+            Ok(_) | Err(_) => failed.push("gdrive-mcp"),
+        }
     }
 
     println!();
