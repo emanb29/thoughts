@@ -22,8 +22,10 @@ struct Cli {
 enum Cmd {
     /// Capture a new molecule into the inbox.
     Add {
-        /// Thought text, URL, or (with --source file) a file path. If omitted, read from stdin.
-        target: Option<String>,
+        /// Thought text, URL, or (with --source file) a file path. Bare words
+        /// are joined with spaces, so `t add my thought` == `t add 'my thought'`.
+        /// If omitted, read from stdin.
+        target: Vec<String>,
         /// Where the thought came from. Auto-detected as `url` for http(s) targets; otherwise `manual`.
         #[arg(long, value_enum)]
         source: Option<Source>,
@@ -110,6 +112,24 @@ fn read_stdin() -> Result<String> {
         .read_to_string(&mut buf)
         .context("reading thought from stdin")?;
     Ok(buf)
+}
+
+/// Re-join the bare positional words clap collected for `t add` into a
+/// single thought string. The shell has already done word-splitting and
+/// expansion before we see `words`, so all we do is reconstruct the line
+/// with single-space separators. An empty vec means nothing was passed,
+/// which we signal as `None` so `add` falls back to reading stdin.
+///
+/// Note: this collapses any run of shell whitespace between words to one
+/// space (`t add a    b` -> `"a b"`); that information is lost at the
+/// shell boundary and cannot be recovered here. See `tests/add_cli.rs`
+/// for the full set of shell-expansion behaviors this implies.
+fn join_target(words: Vec<String>) -> Option<String> {
+    if words.is_empty() {
+        None
+    } else {
+        Some(words.join(" "))
+    }
 }
 
 fn add(
@@ -458,9 +478,55 @@ fn main() -> Result<()> {
             source,
             origin,
             note,
-        } => add(target, source, origin, note),
+        } => add(join_target(target), source, origin, note),
         Cmd::List { prefix } => list(prefix),
         Cmd::Doctor => doctor(),
         Cmd::AuthAll => auth_all(),
+    }
+}
+
+#[cfg(test)]
+mod join_target_tests {
+    use super::join_target;
+
+    fn v(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn empty_vec_is_none_for_stdin_fallback() {
+        assert_eq!(join_target(Vec::new()), None);
+    }
+
+    #[test]
+    fn single_word_passes_through() {
+        assert_eq!(join_target(v(&["hello"])), Some("hello".to_string()));
+    }
+
+    #[test]
+    fn bare_words_join_with_single_spaces() {
+        assert_eq!(
+            join_target(v(&["my", "thought", "like", "this"])),
+            Some("my thought like this".to_string())
+        );
+    }
+
+    #[test]
+    fn already_quoted_single_arg_is_unchanged() {
+        // The shell hands us one element for `t add 'my thought like this'`;
+        // joining a one-element vec is a no-op, so the bare-word and quoted
+        // forms produce identical thought text.
+        assert_eq!(
+            join_target(v(&["my thought like this"])),
+            join_target(v(&["my", "thought", "like", "this"])),
+        );
+    }
+
+    #[test]
+    fn empty_string_words_still_count_as_present() {
+        // An explicitly-passed empty arg (e.g. `t add ''`) is NOT the same
+        // as passing nothing: it yields Some(""), not None. `add` then
+        // rejects it downstream as an empty thought rather than reading stdin.
+        assert_eq!(join_target(v(&[""])), Some(String::new()));
     }
 }
