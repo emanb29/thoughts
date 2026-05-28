@@ -55,6 +55,23 @@ t ls <prefix>                # filter by ULID prefix (one match or many)
 For full molecule detail, just `cat $THOUGHTS_DIR/inbox/<ULID>.md` — the
 file format is plain markdown with YAML frontmatter.
 
+## Setup (`t`)
+
+```sh
+t doctor                     # diagnose: which external tools are installed + authed
+t auth-all                   # interactively auth every dependency that needs it
+                             #   (currently gh + Google Drive MCP server)
+                             #   already-authed tools are skipped
+```
+
+`t doctor` is read-only diagnostic — version, auth state, and OS-specific
+install hints for anything missing. `t auth-all` is the "do the rest of the
+setup" companion — it shells out to each tool's own auth subcommand
+sequentially, inheriting stdio so you can interact directly. Browser
+opening is delegated to each tool, with a platform-aware `open_url` helper
+(`open` on macOS, `xdg-open` on Linux, `wslview`/`cmd.exe` on WSL, `start`
+on Windows) available for any future tools that just print a URL.
+
 ## Triage daemon (`thought-universe-triage`)
 
 A long-lived tokio process that polls `inbox/` + `pool/molecules/` and

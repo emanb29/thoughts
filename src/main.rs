@@ -45,6 +45,11 @@ enum Cmd {
     /// authenticated. Prints status and OS-specific install suggestions
     /// for anything missing.
     Doctor,
+    /// Interactively run the auth flow for every dependency that needs it
+    /// (currently gh and the Google Drive MCP server). Skips tools that
+    /// are already authenticated.
+    #[command(name = "auth-all")]
+    AuthAll,
 }
 
 #[derive(Copy, Clone, ValueEnum, Serialize)]
@@ -307,6 +312,72 @@ fn doctor() -> Result<()> {
     Ok(())
 }
 
+/// Run each known auth flow sequentially, inheriting stdio so the user
+/// can interact with each tool directly. Tools that are already authed
+/// are skipped (gh's `auth status` check makes this reliable; the
+/// gdrive-mcp server's `auth` subcommand is itself idempotent so we
+/// always run it and let it short-circuit).
+fn auth_all() -> Result<()> {
+    use std::process::Command;
+
+    println!("Running interactive auth for every dependency that needs it.\n");
+    let mut ran = 0usize;
+    let mut skipped = 0usize;
+    let mut failed: Vec<&'static str> = Vec::new();
+
+    // --- gh ---------------------------------------------------------------
+    if !gh_already_authed() {
+        println!("→ gh: launching `gh auth login --web`");
+        match Command::new("gh").args(["auth", "login", "--web"]).status() {
+            Ok(s) if s.success() => ran += 1,
+            Ok(_) | Err(_) => failed.push("gh"),
+        }
+    } else {
+        println!("✓ gh: already authenticated, skipping");
+        skipped += 1;
+    }
+    println!();
+
+    // --- gdrive-mcp -------------------------------------------------------
+    // The legacy reference server's `auth` subcommand is idempotent (re-runs
+    // are safe and short-circuit when creds are already fresh), so we don't
+    // try to predict whether it's needed -- we just run it and let it
+    // decide. The npm package is downloaded into the user's npx cache; the
+    // server then opens a browser itself (or prints a URL we'd want to
+    // hand to `doctor::open_url` if the server didn't).
+    println!("→ gdrive-mcp: launching `npx -y @modelcontextprotocol/server-gdrive auth`");
+    match Command::new("npx")
+        .args(["-y", "@modelcontextprotocol/server-gdrive", "auth"])
+        .status()
+    {
+        Ok(s) if s.success() => ran += 1,
+        Ok(_) | Err(_) => failed.push("gdrive-mcp"),
+    }
+
+    println!();
+    println!(
+        "Done. {ran} flow{} ran, {skipped} skipped (already authed){}.",
+        if ran == 1 { "" } else { "s" },
+        if failed.is_empty() {
+            String::new()
+        } else {
+            format!(", {} failed: {}", failed.len(), failed.join(", "))
+        },
+    );
+    if !failed.is_empty() {
+        eyre::bail!("auth-all: {} flow(s) failed", failed.len());
+    }
+    Ok(())
+}
+
+fn gh_already_authed() -> bool {
+    std::process::Command::new("gh")
+        .args(["auth", "status"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 fn main() -> Result<()> {
     color_eyre::install()?;
     let cli = Cli::parse();
@@ -319,5 +390,6 @@ fn main() -> Result<()> {
         } => add(target, source, origin, note),
         Cmd::List { prefix } => list(prefix),
         Cmd::Doctor => doctor(),
+        Cmd::AuthAll => auth_all(),
     }
 }

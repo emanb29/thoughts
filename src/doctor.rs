@@ -393,3 +393,72 @@ pub fn startup_summary(prereqs: &[Prereq]) -> String {
         .collect::<Vec<_>>()
         .join(" | ")
 }
+
+// ----- Platform-aware browser opener ---------------------------------------
+
+/// Open a URL in the user's default browser, using the platform-appropriate
+/// command. Falls back to printing the URL when no opener is known or the
+/// spawn fails -- worst case the user copies and pastes.
+///
+/// WSL is detected separately from plain Linux because xdg-open in WSL
+/// either doesn't exist or tries to open a non-existent Linux GUI. We
+/// prefer `wslview` (provided by wslu) and fall back to `cmd.exe /c start`
+/// for environments without it.
+pub fn open_url(url: &str) -> bool {
+    use std::process::Command;
+    let attempts: Vec<(&str, Vec<&str>)> = match detect_browser_platform() {
+        BrowserPlatform::Macos => vec![("open", vec![url])],
+        BrowserPlatform::Windows => vec![("cmd", vec!["/c", "start", "", url])],
+        BrowserPlatform::Wsl => vec![
+            ("wslview", vec![url]),
+            ("cmd.exe", vec!["/c", "start", "", url]),
+        ],
+        BrowserPlatform::Linux => vec![("xdg-open", vec![url])],
+        BrowserPlatform::Unknown => vec![],
+    };
+    for (program, args) in attempts {
+        match Command::new(program).args(&args).spawn() {
+            Ok(_) => return true,
+            Err(_) => continue,
+        }
+    }
+    eprintln!("(no browser opener available -- open this URL manually: {url})");
+    false
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BrowserPlatform {
+    Macos,
+    Linux,
+    Wsl,
+    Windows,
+    Unknown,
+}
+
+pub fn detect_browser_platform() -> BrowserPlatform {
+    if cfg!(target_os = "macos") {
+        return BrowserPlatform::Macos;
+    }
+    if cfg!(target_os = "windows") {
+        return BrowserPlatform::Windows;
+    }
+    if cfg!(target_os = "linux") {
+        if is_wsl() {
+            return BrowserPlatform::Wsl;
+        }
+        return BrowserPlatform::Linux;
+    }
+    BrowserPlatform::Unknown
+}
+
+fn is_wsl() -> bool {
+    if std::env::var("WSL_INTEROP").is_ok() || std::env::var("WSL_DISTRO_NAME").is_ok() {
+        return true;
+    }
+    std::fs::read_to_string("/proc/version")
+        .map(|s| {
+            let lc = s.to_ascii_lowercase();
+            lc.contains("microsoft") || lc.contains("wsl")
+        })
+        .unwrap_or(false)
+}
