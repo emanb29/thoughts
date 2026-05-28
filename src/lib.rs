@@ -71,6 +71,126 @@ pub fn blobs_dir(root: &Path) -> PathBuf {
     root.join("universe").join("blobs")
 }
 
+/// OAuth client JSON downloaded once from GCP Console. The gdrive MCP
+/// server reads this path via `GDRIVE_OAUTH_PATH`; we stash it under
+/// `$THOUGHTS_DIR` so it survives npx cache invalidation.
+pub fn gdrive_oauth_keys_path() -> PathBuf {
+    thoughts_dir().join(".gdrive").join("gcp-oauth.keys.json")
+}
+
+/// User credentials cache written by the gdrive MCP server after the
+/// interactive auth handshake. Exposed to the server via
+/// `GDRIVE_CREDENTIALS_PATH`.
+pub fn gdrive_credentials_path() -> PathBuf {
+    thoughts_dir()
+        .join(".gdrive")
+        .join("gdrive-server-credentials.json")
+}
+
+/// The scope the gdrive MCP server requests. Must stay in sync with the
+/// `scopes:` array in `@modelcontextprotocol/server-gdrive` so a refresh
+/// performed against this scope proves the server will work on next run.
+pub const GDRIVE_REQUIRED_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
+
+/// Best-effort check that the cached gdrive credentials still work for
+/// the required Drive scope. Reads the OAuth client (client_id +
+/// client_secret) and the cached refresh_token, then exchanges them for
+/// an access token via Google's token endpoint with `scope` pinned to
+/// `GDRIVE_REQUIRED_SCOPE`.
+///
+/// Success means: Google accepted the refresh_token AND will mint a
+/// token covering the scope the server needs -- effectively idempotent
+/// proof that a re-run of the npx `auth` flow is unnecessary.
+///
+/// Returns `Ok(())` when valid; `Err(reason)` describes why we should
+/// re-auth (missing file, bad JSON, network error, revoked token, scope
+/// downgrade, etc.). Callers should treat any error as "run the
+/// interactive auth flow."
+pub fn gdrive_refresh_token_valid() -> std::result::Result<(), String> {
+    let keys_path = gdrive_oauth_keys_path();
+    let creds_path = gdrive_credentials_path();
+
+    let keys_raw = std::fs::read_to_string(&keys_path)
+        .map_err(|e| format!("read {}: {e}", keys_path.display()))?;
+    let creds_raw = std::fs::read_to_string(&creds_path)
+        .map_err(|e| format!("read {}: {e}", creds_path.display()))?;
+
+    let keys_json: serde_json::Value = serde_json::from_str(&keys_raw)
+        .map_err(|e| format!("parse {}: {e}", keys_path.display()))?;
+    let creds_json: serde_json::Value = serde_json::from_str(&creds_raw)
+        .map_err(|e| format!("parse {}: {e}", creds_path.display()))?;
+
+    // GCP downloads use either `installed` (Desktop) or `web` (Web) as
+    // the outer key.
+    let client = keys_json
+        .get("installed")
+        .or_else(|| keys_json.get("web"))
+        .ok_or_else(|| "keys file has neither `installed` nor `web` key".to_string())?;
+    let client_id = client
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "keys file: missing client_id".to_string())?;
+    let client_secret = client
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "keys file: missing client_secret".to_string())?;
+    let refresh_token = creds_json
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "credentials file: missing refresh_token".to_string())?;
+
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    rt.block_on(async {
+        let client_http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|e| format!("http client: {e}"))?;
+        let resp = client_http
+            .post("https://oauth2.googleapis.com/token")
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("client_id", client_id),
+                ("client_secret", client_secret),
+                ("scope", GDRIVE_REQUIRED_SCOPE),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("token endpoint: {e}"))?;
+        let status = resp.status();
+        let body_text = resp
+            .text()
+            .await
+            .map_err(|e| format!("token endpoint body: {e}"))?;
+        let body: serde_json::Value = serde_json::from_str(&body_text)
+            .map_err(|e| format!("token endpoint body parse: {e} (raw: {body_text})"))?;
+        if !status.is_success() {
+            let err = body
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let desc = body
+                .get("error_description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return Err(format!("token endpoint {status}: {err} {desc}").trim().to_string());
+        }
+        // Google omits `scope` from the response when the granted scope
+        // matches exactly what was requested -- so the absence of a
+        // downgrade is itself the signal. Only fail if a `scope` field
+        // is present AND does not contain our required scope.
+        if let Some(scope) = body.get("scope").and_then(|v| v.as_str())
+            && !scope.split_whitespace().any(|s| s == GDRIVE_REQUIRED_SCOPE)
+        {
+            return Err(format!(
+                "granted scope `{scope}` does not include `{GDRIVE_REQUIRED_SCOPE}`"
+            ));
+        }
+        Ok(())
+    })
+}
+
 pub fn now_rfc3339_seconds() -> Result<String> {
     let now = OffsetDateTime::now_utc()
         .replace_nanosecond(0)

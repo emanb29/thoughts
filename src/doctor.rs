@@ -359,9 +359,13 @@ pub fn install_suggestions(name: &str, os: Os) -> Vec<String> {
                 Os::Linux(LinuxFamily::Other) | Os::Unknown => "install Node.js (provides npx)",
                 Os::Windows => "winget install OpenJS.NodeJS",
             };
+            let keys = crate::gdrive_oauth_keys_path();
             vec![
                 format!("{node_install}  # for `npx`"),
-                "first-time auth: npx -y @modelcontextprotocol/server-gdrive auth  # interactive OAuth".into(),
+                "OAuth client JSON: create at https://console.cloud.google.com/apis/credentials".into(),
+                "  → Desktop app credentials + enable Drive API; download and save as:".into(),
+                format!("       {}", keys.display()),
+                "first-time auth: `t auth-all`  (or `npx -y @modelcontextprotocol/server-gdrive auth`)".into(),
                 "the daemon attempts MCP by default; auth failure silently falls back to public-export.".into(),
                 "opt out: THOUGHTS_MCP_GDRIVE=0  (forces the public-export path)".into(),
                 "swap servers: THOUGHTS_MCP_GDRIVE_CMD=\"<command and args>\"".into(),

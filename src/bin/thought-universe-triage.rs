@@ -6,8 +6,8 @@ use eyre::{Context, Result};
 use reqwest::{StatusCode, redirect::Policy};
 use thoughts::{
     Attachment, AttachmentKind, Author, Comment, ContentType, Extraction, Molecule, blobs_dir,
-    hash_bytes, now_rfc3339_seconds, parse_molecule, scan_molecules, store_blob, store_extraction,
-    thoughts_dir, write_molecule,
+    gdrive_credentials_path, gdrive_oauth_keys_path, hash_bytes, now_rfc3339_seconds,
+    parse_molecule, scan_molecules, store_blob, store_extraction, thoughts_dir, write_molecule,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -1911,6 +1911,10 @@ async fn spawn_gdrive_mcp(
         .ok_or_else(|| eyre::eyre!("empty mcp gdrive command"))?;
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(rest);
+    // Point the server at our stable keys/credentials paths so it doesn't
+    // hunt for `gcp-oauth.keys.json` inside its (volatile) npx cache dir.
+    cmd.env("GDRIVE_OAUTH_PATH", gdrive_oauth_keys_path());
+    cmd.env("GDRIVE_CREDENTIALS_PATH", gdrive_credentials_path());
     let transport = TokioChildProcess::new(cmd)
         .map_err(|e| eyre::eyre!("spawn {program}: {e}"))?;
     let svc = ()
