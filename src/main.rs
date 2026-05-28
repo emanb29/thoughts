@@ -530,3 +530,60 @@ mod join_target_tests {
         assert_eq!(join_target(v(&[""])), Some(String::new()));
     }
 }
+
+#[cfg(test)]
+mod github_ref_tests {
+    use super::canonicalize_github_ref;
+
+    // Design decision: `t add owner/repo#N` is shorthand that expands to a
+    // full GitHub issues URL; the triage daemon then tries issue/pr both ways.
+    #[test]
+    fn expands_owner_repo_number_to_issues_url() {
+        assert_eq!(
+            canonicalize_github_ref("rust-lang/rust#123").as_deref(),
+            Some("https://github.com/rust-lang/rust/issues/123"),
+        );
+    }
+
+    #[test]
+    fn allows_dots_dashes_underscores_in_owner_and_repo() {
+        assert_eq!(
+            canonicalize_github_ref("a.b-c/d_e.f#1").as_deref(),
+            Some("https://github.com/a.b-c/d_e.f/issues/1"),
+        );
+    }
+
+    #[test]
+    fn rejects_missing_hash() {
+        assert_eq!(canonicalize_github_ref("owner/repo"), None);
+    }
+
+    #[test]
+    fn rejects_missing_slash() {
+        assert_eq!(canonicalize_github_ref("ownerrepo#1"), None);
+    }
+
+    #[test]
+    fn rejects_non_numeric_issue_number() {
+        assert_eq!(canonicalize_github_ref("owner/repo#12a"), None);
+        assert_eq!(canonicalize_github_ref("owner/repo#abc"), None);
+    }
+
+    #[test]
+    fn rejects_empty_number() {
+        assert_eq!(canonicalize_github_ref("owner/repo#"), None);
+    }
+
+    #[test]
+    fn rejects_empty_owner_or_repo() {
+        assert_eq!(canonicalize_github_ref("/repo#1"), None);
+        assert_eq!(canonicalize_github_ref("owner/#1"), None);
+    }
+
+    #[test]
+    fn a_full_url_is_not_treated_as_a_bare_ref() {
+        // No `#`, and the `://` colon is not a valid ident char, so a real
+        // URL falls through to normal url handling rather than expanding.
+        assert_eq!(canonicalize_github_ref("https://github.com/o/r/issues/1"), None);
+    }
+}

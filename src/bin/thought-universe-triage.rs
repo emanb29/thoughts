@@ -2166,3 +2166,231 @@ mod base64_tests {
         assert_eq!(base64_decode(encoded), Some(raw));
     }
 }
+
+#[cfg(test)]
+mod triage_logic_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use thoughts::parse_molecule;
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn tmp_dir() -> std::path::PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("tu-triage-test-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn raw_mol(source: &str, origin: Option<&str>) -> Molecule {
+        Molecule {
+            id: "01TESTMOLECULE0000000000TT".into(),
+            captured_at: "2026-01-01T00:00:00Z".into(),
+            source: source.into(),
+            state: STATE_RAW.into(),
+            content_type: Some("text".into()),
+            origin: origin.map(str::to_string),
+            blob: None,
+            blob_json: None,
+            original_name: None,
+            tags: Vec::new(),
+            provider: None,
+            attempts: None,
+            last_error: None,
+            last_attempt_at: None,
+            first_attempt_at: None,
+        }
+    }
+
+    // ---- URL dispatch parsing -------------------------------------------
+    // Design decision: github issue/PR URLs are recognized (issues + pull,
+    // www variant, query/fragment/trailing-slash tolerant); anything else
+    // returns None so dispatch falls through to gdrive/yt-dlp/jina.
+    #[test]
+    fn parse_github_url_recognizes_issue_and_pr() {
+        let i = parse_github_url("https://github.com/owner/repo/issues/42").unwrap();
+        assert_eq!((i.owner.as_str(), i.repo.as_str(), i.number), ("owner", "repo", 42));
+        assert_eq!(i.kind, GhKind::Issue);
+
+        let p = parse_github_url("https://github.com/o/r/pull/7").unwrap();
+        assert_eq!(p.kind, GhKind::Pr);
+        assert_eq!(p.number, 7);
+    }
+
+    #[test]
+    fn parse_github_url_tolerates_www_query_fragment_and_trailing_slash() {
+        assert!(parse_github_url("https://www.github.com/o/r/issues/1").is_some());
+        let q = parse_github_url("https://github.com/o/r/issues/42?foo=bar#frag").unwrap();
+        assert_eq!(q.number, 42);
+        let t = parse_github_url("https://github.com/o/r/issues/42/").unwrap();
+        assert_eq!(t.number, 42);
+    }
+
+    #[test]
+    fn parse_github_url_rejects_non_github_and_malformed() {
+        assert!(parse_github_url("https://example.com/o/r/issues/1").is_none());
+        assert!(parse_github_url("https://github.com/o/r").is_none()); // too few segments
+        assert!(parse_github_url("https://github.com/o/r/wiki/1").is_none()); // not issues/pull
+        assert!(parse_github_url("https://github.com/o/r/issues/abc").is_none()); // non-numeric
+    }
+
+    // ---- provider classification ----------------------------------------
+    // Design decision: provider_for labels a molecule's origin host for the
+    // needs_auth path (so the user knows which credential to fix).
+    #[test]
+    fn provider_for_labels_known_hosts() {
+        assert_eq!(provider_for("https://drive.google.com/file/d/X/view"), "google_drive");
+        assert_eq!(provider_for("https://github.com/o/r"), "github_private");
+        assert_eq!(provider_for("https://www.tiktok.com/@u/video/1"), "tiktok");
+        assert_eq!(provider_for("https://example.com/x"), "example.com");
+        assert_eq!(provider_for("not a url"), "unknown");
+    }
+
+    // ---- yt-dlp whitelist ------------------------------------------------
+    // Design decision: only an explicit host whitelist routes to yt-dlp;
+    // everything else falls through to the Jina reader.
+    #[test]
+    fn yt_dlp_whitelist_matches_only_listed_hosts() {
+        assert_eq!(yt_dlp_provider_for("https://www.youtube.com/watch?v=x"), Some("youtube"));
+        assert_eq!(yt_dlp_provider_for("https://youtu.be/x"), Some("youtube"));
+        assert_eq!(yt_dlp_provider_for("https://tiktok.com/@u/video/1"), Some("tiktok"));
+        assert_eq!(yt_dlp_provider_for("https://x.com/u/status/1"), Some("twitter"));
+        // Not whitelisted -> None (handled by Jina).
+        assert_eq!(yt_dlp_provider_for("https://example.com/v"), None);
+        assert_eq!(yt_dlp_provider_for("https://github.com/o/r"), None);
+    }
+
+    // ---- retry backoff schedule -----------------------------------------
+    // Design decision: ready_for_retry gates retries on an exponential
+    // backoff (10min * 2^(attempts-1)) capped at max_backoff; a fresh
+    // molecule with no last_attempt_at is always ready.
+    fn at(minutes_ago: i64) -> String {
+        (OffsetDateTime::now_utc() - time::Duration::minutes(minutes_ago))
+            .format(&Rfc3339)
+            .unwrap()
+    }
+
+    #[test]
+    fn ready_for_retry_fresh_molecule_is_ready() {
+        let m = raw_mol("url", Some("https://example.com"));
+        assert!(ready_for_retry(&m, Duration::from_secs(86_400)));
+    }
+
+    #[test]
+    fn ready_for_retry_respects_exponential_window() {
+        let mut m = raw_mol("url", Some("https://example.com"));
+        m.attempts = Some(1); // base window = 10 min
+        m.last_attempt_at = Some(at(5));
+        assert!(!ready_for_retry(&m, Duration::from_secs(86_400)), "5min < 10min window");
+        m.last_attempt_at = Some(at(20));
+        assert!(ready_for_retry(&m, Duration::from_secs(86_400)), "20min > 10min window");
+    }
+
+    #[test]
+    fn ready_for_retry_caps_at_max_backoff() {
+        let mut m = raw_mol("url", Some("https://example.com"));
+        m.attempts = Some(10); // uncapped window would be ~36 hours
+        let cap = Duration::from_secs(3600); // 1 hour cap
+        m.last_attempt_at = Some(at(30));
+        assert!(!ready_for_retry(&m, cap), "30min < 1h cap");
+        m.last_attempt_at = Some(at(120));
+        assert!(ready_for_retry(&m, cap), "2h > 1h cap");
+    }
+
+    // ---- apply() state machine ------------------------------------------
+    // Design decision: triage outcomes drive raw -> triaged / needs_auth /
+    // dead / unavailable, and unavailable escalates to dead at max_attempts.
+    fn apply_and_reload(outcome: Outcome, mut starting: Molecule, max_attempts: u32) -> Molecule {
+        let dir = tmp_dir();
+        let path = dir.join(format!("{}.md", starting.id));
+        starting.id = path.file_stem().unwrap().to_str().unwrap().to_string();
+        apply(&path, starting, "body".into(), outcome, max_attempts).expect("apply");
+        parse_molecule(&path).expect("reload").meta
+    }
+
+    #[test]
+    fn triaged_outcome_clears_retry_bookkeeping() {
+        let mut m = raw_mol("url", Some("https://example.com"));
+        m.attempts = Some(2);
+        m.first_attempt_at = Some("2026-01-01T00:00:00Z".into());
+        m.last_error = Some("prior failure".into());
+        let out = apply_and_reload(
+            Outcome::Triaged { blob: Some("md-sha".into()), blob_json: Some("json-sha".into()) },
+            m, 8,
+        );
+        assert_eq!(out.state, STATE_TRIAGED);
+        assert_eq!(out.blob.as_deref(), Some("md-sha"));
+        assert_eq!(out.blob_json.as_deref(), Some("json-sha"));
+        assert!(out.attempts.is_none(), "attempts cleared on success");
+        assert!(out.first_attempt_at.is_none(), "first_attempt_at cleared on success");
+        assert!(out.last_error.is_none(), "last_error cleared on success");
+        assert!(out.last_attempt_at.is_some(), "last_attempt_at stamped");
+    }
+
+    #[test]
+    fn unavailable_first_attempt_sets_attempt_bookkeeping() {
+        let out = apply_and_reload(
+            Outcome::Unavailable { reason: "timeout".into() },
+            raw_mol("url", Some("https://example.com")),
+            8,
+        );
+        assert_eq!(out.state, STATE_UNAVAILABLE);
+        assert_eq!(out.attempts, Some(1));
+        assert!(out.first_attempt_at.is_some());
+        assert_eq!(out.last_error.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn unavailable_escalates_to_dead_at_max_attempts() {
+        let mut m = raw_mol("url", Some("https://example.com"));
+        m.attempts = Some(2); // this is the 3rd
+        m.first_attempt_at = Some("2026-01-01T00:00:00Z".into());
+        let out = apply_and_reload(Outcome::Unavailable { reason: "still down".into() }, m, 3);
+        assert_eq!(out.attempts, Some(3));
+        assert_eq!(out.state, STATE_DEAD, "promoted to dead once attempts >= max");
+        assert_eq!(
+            out.first_attempt_at.as_deref(),
+            Some("2026-01-01T00:00:00Z"),
+            "first_attempt_at preserved across escalation"
+        );
+    }
+
+    #[test]
+    fn needs_auth_outcome_records_provider() {
+        let out = apply_and_reload(
+            Outcome::NeedsAuth { provider: "github_private".into() },
+            raw_mol("url", Some("https://github.com/o/r")),
+            8,
+        );
+        assert_eq!(out.state, STATE_NEEDS_AUTH);
+        assert_eq!(out.provider.as_deref(), Some("github_private"));
+    }
+
+    #[test]
+    fn dead_outcome_records_reason() {
+        let out = apply_and_reload(
+            Outcome::Dead { reason: "404 gone".into() },
+            raw_mol("url", Some("https://example.com")),
+            8,
+        );
+        assert_eq!(out.state, STATE_DEAD);
+        assert_eq!(out.last_error.as_deref(), Some("404 gone"));
+    }
+
+    // ---- gh failure classification --------------------------------------
+    // Design decision: a private-repo auth failure surfaces as NeedsAuth
+    // (so the molecule parks in needs_auth), while a 404 is a retryable
+    // Unavailable, not a permanent Dead.
+    #[test]
+    fn classify_gh_failure_maps_auth_and_notfound() {
+        let gh_ref = GhRef { owner: "o".into(), repo: "r".into(), kind: GhKind::Issue, number: 1 };
+        assert!(matches!(
+            classify_gh_failure(&gh_ref, GhRun::NeedsAuth("login required".into())),
+            Outcome::NeedsAuth { .. }
+        ));
+        assert!(matches!(
+            classify_gh_failure(&gh_ref, GhRun::NotFound("404".into())),
+            Outcome::Unavailable { .. }
+        ));
+    }
+}

@@ -825,4 +825,88 @@ mod schema_tests {
         assert!(matches!(back.content_type, Some(ContentType::Pr)));
         assert_eq!(back.state.as_deref(), Some("merged"));
     }
+
+    // ---- timestamp format ------------------------------------------------
+    // Design decision: captured_at (and every timestamp the daemon writes)
+    // is RFC3339 in UTC, rounded to whole seconds -- no sub-second noise.
+    #[test]
+    fn now_rfc3339_seconds_is_utc_whole_seconds() {
+        let s = now_rfc3339_seconds().expect("format now");
+        assert!(s.ends_with('Z'), "expected UTC 'Z' suffix: {s}");
+        assert!(!s.contains('.'), "expected whole-second precision (no '.'): {s}");
+        assert!(
+            OffsetDateTime::parse(&s, &Rfc3339).is_ok(),
+            "must round-trip as RFC3339: {s}"
+        );
+    }
+
+    // ---- storage layout --------------------------------------------------
+    // Design decision: molecules live in inbox/ then universe/molecules/;
+    // content-addressed blobs live in universe/blobs/.
+    #[test]
+    fn molecule_and_blob_dirs_have_fixed_layout() {
+        let root = Path::new("/tmp/tu-root");
+        assert_eq!(
+            molecule_dirs(root),
+            vec![root.join("inbox"), root.join("universe").join("molecules")],
+        );
+        assert_eq!(blobs_dir(root), root.join("universe").join("blobs"));
+    }
+
+    // ---- gdrive credential paths ----------------------------------------
+    // Design decision: the gdrive MCP OAuth client + cached credentials live
+    // under $THOUGHTS_DIR/.gdrive/ (stable across npx cache invalidation),
+    // sharing one parent so a single mkdir -p prepares both.
+    #[test]
+    fn gdrive_paths_are_under_dot_gdrive() {
+        let keys = gdrive_oauth_keys_path();
+        let creds = gdrive_credentials_path();
+        assert!(keys.ends_with(".gdrive/gcp-oauth.keys.json"), "{keys:?}");
+        assert!(
+            creds.ends_with(".gdrive/gdrive-server-credentials.json"),
+            "{creds:?}"
+        );
+        assert_eq!(keys.parent(), creds.parent());
+    }
+
+    // ---- frontmatter field omission --------------------------------------
+    // Design decision: optional Molecule fields use skip_serializing_if so a
+    // freshly captured text molecule has no blob/origin/provider noise, while
+    // tags is always present (an empty list).
+    fn sample_text_molecule() -> Molecule {
+        Molecule {
+            id: "01TEXTCAPTURE0000000000000".into(),
+            captured_at: "2026-01-01T00:00:00Z".into(),
+            source: "manual".into(),
+            state: "raw".into(),
+            content_type: Some("text".into()),
+            origin: None,
+            blob: None,
+            blob_json: None,
+            original_name: None,
+            tags: Vec::new(),
+            provider: None,
+            attempts: None,
+            last_error: None,
+            last_attempt_at: None,
+            first_attempt_at: None,
+        }
+    }
+
+    #[test]
+    fn text_molecule_omits_blob_and_origin_keeps_tags() {
+        let yaml = serde_yaml::to_string(&sample_text_molecule()).unwrap();
+        assert!(!yaml.contains("blob:"), "blob omitted when None:\n{yaml}");
+        assert!(!yaml.contains("origin:"), "origin omitted when None:\n{yaml}");
+        assert!(!yaml.contains("attempts:"), "attempts omitted when None:\n{yaml}");
+        assert!(yaml.contains("tags: []"), "empty tags always serialized:\n{yaml}");
+    }
+
+    #[test]
+    fn blob_field_serialized_when_present() {
+        let mut m = sample_text_molecule();
+        m.blob = Some("deadbeef".into());
+        let yaml = serde_yaml::to_string(&m).unwrap();
+        assert!(yaml.contains("blob: deadbeef"), "{yaml}");
+    }
 }
