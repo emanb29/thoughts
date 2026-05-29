@@ -1,7 +1,237 @@
 pub mod doctor;
+pub mod embedding;
+pub mod extraction;
+pub mod index;
 
 use std::io;
 use std::path::{Path, PathBuf};
+
+// ===========================================================================
+// Atom schema (v1)
+// ===========================================================================
+//
+// Atoms are the fine-grained, derived knowledge layer: each atom is one
+// resolved, self-contained claim extracted from a molecule's content blob by
+// the Tier-1 LLM pipeline. They live at ~/thoughts/universe/atoms/<ulid>.md
+// (frontmatter + body = the claim text). They are a rebuildable cache --
+// delete them and re-run extraction to regenerate.
+//
+// Storage convention mirrors molecules: YAML frontmatter delimited by `---`
+// lines, body = the claim text (the `text` field rendered as the document
+// body rather than duplicated in frontmatter). parse_atom / write_atom are
+// the canonical read/write pair.
+//
+// Pipeline states that live in the daemon bin:
+//   raw -> triaged -> atomized -> linked
+// STATE_ATOMIZED and STATE_LINKED are defined in the daemon alongside the
+// others (STATE_RAW, STATE_TRIAGED, etc.) since all state constants live
+// there and they are not used by the library itself.
+
+/// Fine-grained knowledge unit derived from a molecule's content blob.
+///
+/// One atom = one resolved, self-contained claim. Atoms are an append-only,
+/// rebuildable cache (derived from preserved molecules + extraction blobs).
+/// Human/non-derivable state lives only on molecules; atoms carry only LLM-
+/// derived fields.
+///
+/// Stored as `~/thoughts/universe/atoms/<id>.md`:
+/// - YAML frontmatter with all metadata fields
+/// - body = the claim text (`text` field rendered as the markdown document body)
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Atom {
+    /// ULID string, e.g. "01HWZP3XKJABCDEF0123456789". The filename is
+    /// `<id>.md`.
+    pub id: String,
+
+    /// ULID of the parent molecule this atom was extracted from. Backlink so
+    /// atoms can be traced to their source without scanning molecules.
+    pub molecule_id: String,
+
+    /// SHA-256 hex of the extraction blob that was fed to the LLM extractor.
+    /// `None` for molecules with no extraction blob (plain-text captures).
+    /// Used to detect when re-extraction is needed (source blob changed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_blob_sha: Option<String>,
+
+    /// The fine-grained knowledge claim. Referents resolved at extraction
+    /// time (the molecule is in LLM context then, so resolution is free).
+    /// This field is rendered as the markdown document body, not duplicated
+    /// in the frontmatter.
+    pub text: String,
+
+    /// Semantic kind of this atom. Guides downstream rendering and retrieval.
+    pub kind: Kind,
+
+    /// LLM-suggested tags for this atom. Derived; human tags live on
+    /// molecules instead.
+    #[serde(default)]
+    pub tags: Vec<String>,
+
+    /// Which extractor impl produced this atom (`fake`, `claude_cli`,
+    /// `anthropic_api`, ...).
+    pub extractor: String,
+
+    /// Prompt / extraction schema version. Bump when the extraction prompt
+    /// changes incompatibly so rebuilds are reproducible.
+    pub prompt_version: String,
+
+    /// LLM model identifier used for extraction (e.g. `claude-haiku-4-5`).
+    pub model: String,
+
+    /// Embedding model identifier, if this atom has been embedded
+    /// (e.g. `gemini-embedding-2`, `bge-small-en-v1.5`). `None` until the
+    /// `linked` pipeline stage runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_model: Option<String>,
+
+    /// RFC3339 UTC timestamp, whole-second precision (no sub-second noise),
+    /// e.g. `"2026-05-28T13:00:00Z"`. Use [`now_rfc3339_seconds`] to
+    /// generate.
+    pub created_at: String,
+}
+
+/// Semantic kind of an [`Atom`]. Serializes as lowercase strings
+/// (`"claim"`, `"quote"`, `"question"`, `"definition"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// A declarative statement or observation (the most common kind).
+    Claim,
+    /// A verbatim or near-verbatim quotation from the source.
+    Quote,
+    /// An open question raised by or derivable from the source.
+    Question,
+    /// A definition or explanation of a term, concept, or symbol.
+    Definition,
+}
+
+/// Directory where atom `.md` files live: `<root>/universe/atoms/`.
+pub fn atoms_dir(root: &Path) -> PathBuf {
+    root.join("universe").join("atoms")
+}
+
+/// Directory for the derived vector index and link-graph tables:
+/// `<root>/universe/index/`. LanceDB datasets are stored here; the
+/// directory is created on first use.
+pub fn index_dir(root: &Path) -> PathBuf {
+    root.join("universe").join("index")
+}
+
+/// Canonical parsed representation of an atom `.md` file.
+#[derive(Debug, Clone)]
+pub struct ParsedAtom {
+    pub meta: Atom,
+    pub path: PathBuf,
+}
+
+/// Write an [`Atom`] to `<atoms_dir>/<atom.id>.md`.
+///
+/// Convention (mirrors [`write_molecule`]):
+/// - YAML frontmatter between `---` delimiters
+/// - The `text` field is rendered as the document body (and omitted from
+///   the frontmatter so it is not duplicated)
+/// - A blank line separates frontmatter from body when body is non-empty
+pub fn write_atom(atoms_dir: &Path, atom: &Atom) -> eyre::Result<()> {
+    use eyre::Context as _;
+
+    // Serialize frontmatter excluding `text` (rendered as the body instead).
+    // We build a temporary struct-like map to keep serde driving the YAML.
+    let fm = AtomFrontmatter::from_atom(atom);
+    let frontmatter = serde_yaml::to_string(&fm).context("serializing atom frontmatter")?;
+
+    let body = atom.text.trim_end();
+    let contents = if body.is_empty() {
+        format!("---\n{frontmatter}---\n")
+    } else {
+        format!("---\n{frontmatter}---\n\n{body}\n")
+    };
+
+    std::fs::create_dir_all(atoms_dir)
+        .with_context(|| format!("creating {}", atoms_dir.display()))?;
+    let path = atoms_dir.join(format!("{}.md", atom.id));
+    std::fs::write(&path, contents).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Read an atom from `<path>` (must be a `<ulid>.md` file).
+pub fn parse_atom(path: &Path) -> eyre::Result<ParsedAtom> {
+    use eyre::Context as _;
+    use gray_matter::Matter;
+    use gray_matter::engine::YAML;
+
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let matter = Matter::<YAML>::new();
+    let parsed = matter.parse(&raw);
+    let fm = parsed
+        .data
+        .ok_or_else(|| eyre::eyre!("no frontmatter in {}", path.display()))?;
+    let meta_fm: AtomFrontmatter = fm
+        .deserialize()
+        .with_context(|| format!("deserializing atom frontmatter in {}", path.display()))?;
+    let text = parsed.content.trim().to_string();
+    let meta = meta_fm.into_atom(text);
+    Ok(ParsedAtom {
+        meta,
+        path: path.to_path_buf(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Internal: frontmatter shape (text lives in body, not frontmatter)
+// ---------------------------------------------------------------------------
+
+/// Serde helper: the YAML frontmatter of an atom file. `text` is excluded
+/// because it is rendered as the document body.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct AtomFrontmatter {
+    id: String,
+    molecule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_blob_sha: Option<String>,
+    kind: Kind,
+    #[serde(default)]
+    tags: Vec<String>,
+    extractor: String,
+    prompt_version: String,
+    model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    embedding_model: Option<String>,
+    created_at: String,
+}
+
+impl AtomFrontmatter {
+    fn from_atom(a: &Atom) -> Self {
+        Self {
+            id: a.id.clone(),
+            molecule_id: a.molecule_id.clone(),
+            source_blob_sha: a.source_blob_sha.clone(),
+            kind: a.kind,
+            tags: a.tags.clone(),
+            extractor: a.extractor.clone(),
+            prompt_version: a.prompt_version.clone(),
+            model: a.model.clone(),
+            embedding_model: a.embedding_model.clone(),
+            created_at: a.created_at.clone(),
+        }
+    }
+
+    fn into_atom(self, text: String) -> Atom {
+        Atom {
+            id: self.id,
+            molecule_id: self.molecule_id,
+            source_blob_sha: self.source_blob_sha,
+            text,
+            kind: self.kind,
+            tags: self.tags,
+            extractor: self.extractor,
+            prompt_version: self.prompt_version,
+            model: self.model,
+            embedding_model: self.embedding_model,
+            created_at: self.created_at,
+        }
+    }
+}
 
 use eyre::{Context, Result};
 use gray_matter::Matter;
@@ -908,5 +1138,168 @@ mod schema_tests {
         m.blob = Some("deadbeef".into());
         let yaml = serde_yaml::to_string(&m).unwrap();
         assert!(yaml.contains("blob: deadbeef"), "{yaml}");
+    }
+}
+
+#[cfg(test)]
+mod atom_tests {
+    use super::*;
+
+    // ---- Kind serde ---------------------------------------------------------
+    // Design decision: Kind serializes as lowercase strings so atom frontmatter
+    // is human-readable without knowing the Rust enum variant names.
+    #[test]
+    fn kind_serde_roundtrip() {
+        let cases = [
+            (Kind::Claim, "claim"),
+            (Kind::Quote, "quote"),
+            (Kind::Question, "question"),
+            (Kind::Definition, "definition"),
+        ];
+        for (kind, expected_str) in cases {
+            let serialized = serde_json::to_string(&kind).expect("serialize Kind");
+            assert_eq!(
+                serialized,
+                format!("\"{expected_str}\""),
+                "Kind::{kind:?} should serialize as {expected_str:?}"
+            );
+            let back: Kind = serde_json::from_str(&serialized).expect("deserialize Kind");
+            assert_eq!(back, kind, "roundtrip failed for {kind:?}");
+        }
+    }
+
+    // ---- dir layout ---------------------------------------------------------
+    // Design decision: atoms live in universe/atoms/, the derived index in
+    // universe/index/ -- both under the same universe/ subtree as blobs/.
+    #[test]
+    fn atom_and_index_dirs_have_fixed_layout() {
+        let root = Path::new("/tmp/tu-root");
+        assert_eq!(atoms_dir(root), root.join("universe").join("atoms"));
+        assert_eq!(index_dir(root), root.join("universe").join("index"));
+    }
+
+    // ---- created_at format --------------------------------------------------
+    // Design decision: created_at uses the same now_rfc3339_seconds() format as
+    // every other timestamp in the system -- UTC, whole seconds, RFC3339 'Z'
+    // suffix.
+    #[test]
+    fn created_at_is_utc_whole_seconds() {
+        let ts = now_rfc3339_seconds().expect("format timestamp");
+        assert!(ts.ends_with('Z'), "expected UTC 'Z' suffix: {ts}");
+        assert!(!ts.contains('.'), "expected whole-second precision (no '.'): {ts}");
+        let parsed = time::OffsetDateTime::parse(&ts, &time::format_description::well_known::Rfc3339);
+        assert!(parsed.is_ok(), "must parse as RFC3339: {ts}");
+    }
+
+    // ---- Atom .md roundtrip ------------------------------------------------
+    // Design decision: text lives in the document body, not the frontmatter,
+    // so the file is human-readable as a plain claim. All other fields round-
+    // trip through the frontmatter without loss.
+    fn sample_atom() -> Atom {
+        Atom {
+            id: "01HWZP3XKJABCDEF0123456789".into(),
+            molecule_id: "01HWZP000000000000000MOLEC".into(),
+            source_blob_sha: Some("abc123def456".into()),
+            text: "Rust's borrow checker enforces memory safety at compile time.".into(),
+            kind: Kind::Claim,
+            tags: vec!["rust".into(), "memory-safety".into()],
+            extractor: "fake".into(),
+            prompt_version: "v1".into(),
+            model: "fake-model".into(),
+            embedding_model: None,
+            created_at: "2026-05-28T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn atom_md_roundtrip() {
+        let base = std::env::temp_dir().join(format!("atom_roundtrip_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let atoms = base.as_path();
+        let original = sample_atom();
+
+        write_atom(atoms, &original).expect("write_atom");
+
+        let path = atoms.join(format!("{}.md", original.id));
+        assert!(path.exists(), "atom file should exist at {}", path.display());
+
+        let parsed = parse_atom(&path).expect("parse_atom");
+        let a = parsed.meta;
+
+        assert_eq!(a.id, original.id);
+        assert_eq!(a.molecule_id, original.molecule_id);
+        assert_eq!(a.source_blob_sha, original.source_blob_sha);
+        assert_eq!(a.text, original.text.trim());
+        assert_eq!(a.kind, original.kind);
+        assert_eq!(a.tags, original.tags);
+        assert_eq!(a.extractor, original.extractor);
+        assert_eq!(a.prompt_version, original.prompt_version);
+        assert_eq!(a.model, original.model);
+        assert_eq!(a.embedding_model, original.embedding_model);
+        assert_eq!(a.created_at, original.created_at);
+    }
+
+    #[test]
+    fn atom_text_is_in_body_not_frontmatter() {
+        let base = std::env::temp_dir().join(format!("atom_body_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let atoms = base.as_path();
+        let atom = sample_atom();
+        write_atom(atoms, &atom).expect("write_atom");
+
+        let path = atoms.join(format!("{}.md", atom.id));
+        let raw = std::fs::read_to_string(&path).expect("read atom file");
+
+        // The claim text must appear after the closing `---` delimiter.
+        let after_fm = raw.split("---\n").nth(2).unwrap_or("");
+        assert!(
+            after_fm.contains("borrow checker"),
+            "claim text should be in the document body:\n{raw}"
+        );
+        // `text:` should NOT appear in the frontmatter section.
+        let fm_section = raw.split("---\n").nth(1).unwrap_or("");
+        assert!(
+            !fm_section.contains("text:"),
+            "text field must not appear in frontmatter:\n{raw}"
+        );
+    }
+
+    #[test]
+    fn atom_optional_fields_omitted_when_none() {
+        let base = std::env::temp_dir().join(format!("atom_optional_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let atoms = base.as_path();
+        let mut atom = sample_atom();
+        atom.source_blob_sha = None;
+        atom.embedding_model = None;
+        write_atom(atoms, &atom).expect("write_atom");
+
+        let path = atoms.join(format!("{}.md", atom.id));
+        let raw = std::fs::read_to_string(&path).expect("read atom file");
+        assert!(
+            !raw.contains("source_blob_sha:"),
+            "source_blob_sha should be omitted when None:\n{raw}"
+        );
+        assert!(
+            !raw.contains("embedding_model:"),
+            "embedding_model should be omitted when None:\n{raw}"
+        );
+    }
+
+    #[test]
+    fn atom_with_embedding_model_roundtrips() {
+        let base = std::env::temp_dir().join(format!("atom_embed_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let atoms = base.as_path();
+        let mut atom = sample_atom();
+        atom.embedding_model = Some("gemini-embedding-2".into());
+        write_atom(atoms, &atom).expect("write_atom");
+
+        let path = atoms.join(format!("{}.md", atom.id));
+        let parsed = parse_atom(&path).expect("parse_atom");
+        assert_eq!(
+            parsed.meta.embedding_model.as_deref(),
+            Some("gemini-embedding-2")
+        );
     }
 }

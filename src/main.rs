@@ -9,6 +9,8 @@ use thoughts::{
     gdrive_refresh_token_valid, now_rfc3339_seconds, parse_molecule, scan_molecules, thoughts_dir,
     write_molecule,
 };
+use thoughts::embedding::DualEmbedder;
+use thoughts::index::{InMemoryIndex, IndexStore, rebuild_index_from_atoms};
 use ulid::Ulid;
 
 #[derive(Parser)]
@@ -53,6 +55,17 @@ enum Cmd {
     /// are already authenticated.
     #[command(name = "auth-all")]
     AuthAll,
+    /// Regenerate the derived vector index (both embedding spaces + link graph)
+    /// from canonical atom .md files WITHOUT re-running the LLM extractor.
+    ///
+    /// Use this after changing the embedding model or atom granularity/prompt:
+    /// the design principle is "model change = rebuild, not migration".
+    /// The atom .md files are the source of truth; the index is a derived,
+    /// rebuildable cache.
+    ///
+    /// Steps: scan atoms dir, re-embed via DualEmbedder, upsert all nodes,
+    /// then run a full clean link rebuild (bounded diversity-pruned out-degree).
+    Rebuild,
 }
 
 #[derive(Copy, Clone, ValueEnum, Serialize)]
@@ -383,11 +396,10 @@ fn auth_all() -> Result<()> {
             "https://console.cloud.google.com/apis/library/drive.googleapis.com";
         const OAUTH_CLIENT_URL: &str =
             "https://console.cloud.google.com/apis/credentials/oauthclient";
-        if let Some(parent) = keys_path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
+        if let Some(parent) = keys_path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent) {
                 eprintln!("    (warning: could not create {}: {e})", parent.display());
             }
-        }
         println!("✗ gdrive-mcp: OAuth client JSON not found at {}", keys_path.display());
         println!("    Opening GCP Console in your browser:");
         println!("      • Drive API enable:    {DRIVE_API_URL}");
@@ -482,7 +494,81 @@ fn main() -> Result<()> {
         Cmd::List { prefix } => list(prefix),
         Cmd::Doctor => doctor(),
         Cmd::AuthAll => auth_all(),
+        Cmd::Rebuild => rebuild(),
     }
+}
+
+/// Regenerate the derived vector index from canonical atom .md files.
+///
+/// This is a synchronous CLI command that:
+/// 1. Builds a DualEmbedder (Gemini primary + FakeEmbedder secondary).
+/// 2. Scans all atom .md files under `~/thoughts/universe/atoms/`.
+/// 3. Loads molecule body text for each unique parent molecule.
+/// 4. Re-embeds everything via the DualEmbedder.
+/// 5. Runs a full clean link rebuild (both spaces, bounded diversity-pruned).
+///
+/// Model/granularity changes are applied by running `t rebuild` after the
+/// atoms have been updated — never by migrating the index.
+///
+/// Note: this uses an InMemoryIndex (the index is a derived, non-persistent
+/// cache in v1). When LanceDB persistence is added (feature-gated), this
+/// command will persist the result.
+fn rebuild() -> Result<()> {
+    let root = thoughts_dir();
+    let atoms_dir = thoughts::atoms_dir(&root);
+
+    eprintln!(
+        "t rebuild: scanning atoms in {}",
+        atoms_dir.display()
+    );
+
+    // Build a tokio runtime for the async embedding calls.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime for rebuild")?;
+
+    rt.block_on(async move {
+        let embedder = DualEmbedder {
+            primary: Box::new(thoughts::embedding::GeminiEmbedder::default()),
+            secondary: Box::new(thoughts::embedding::FakeEmbedder::new(
+                0xcafe_babe,
+                "bge-small-en-v1.5-fake",
+                384,
+            )),
+        };
+        let index: std::sync::Arc<dyn IndexStore> = std::sync::Arc::new(InMemoryIndex::new());
+
+        // Molecule body text loader: parse the molecule .md on demand.
+        let root2 = root.clone();
+        let molecule_text_for = move |mol_id: &str| -> Option<String> {
+            // Search inbox + universe/molecules for the molecule file.
+            let candidate_dirs = thoughts::molecule_dirs(&root2);
+            for dir in candidate_dirs {
+                let path = dir.join(format!("{mol_id}.md"));
+                if let Ok(parsed) = thoughts::parse_molecule(&path) {
+                    return Some(parsed.body);
+                }
+            }
+            None
+        };
+
+        let (atom_count, molecule_count, edge_count) = rebuild_index_from_atoms(
+            &atoms_dir,
+            &embedder,
+            index.as_ref(),
+            &molecule_text_for,
+        )
+        .await
+        .context("rebuild_index_from_atoms")?;
+
+        println!(
+            "t rebuild: done — {atom_count} atom(s), {molecule_count} molecule(s), {edge_count} edge(s)"
+        );
+        Ok::<(), eyre::Report>(())
+    })?;
+
+    Ok(())
 }
 
 #[cfg(test)]

@@ -250,7 +250,7 @@ fn run_add(args: &[&str], stdin: Option<&str>) -> String {
 
 /// Pull a single-line scalar frontmatter field (e.g. `source: url`).
 fn meta_field<'a>(content: &'a str, key: &str) -> Option<&'a str> {
-    let fm = content.splitn(3, "---\n").nth(1)?;
+    let fm = content.split("---\n").nth(1)?;
     for line in fm.lines() {
         if let Some(rest) = line.strip_prefix(&format!("{key}: ")) {
             return Some(rest.trim());

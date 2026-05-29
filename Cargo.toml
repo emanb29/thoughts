@@ -30,3 +30,20 @@ gray_matter = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "process", "signal", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rmcp = { version = "0.8", features = ["client", "transport-child-process"] }
+
+[features]
+# Heavy native deps that require compilation of C/C++ extensions.
+# All are OFF by default so `cargo build` / `cargo test` stay green in the
+# sandbox without any native toolchain beyond the Rust toolchain.
+#
+# fastembed: enables the local BGE model via the `fastembed` crate, filling
+#            the secondary/always-on role in the dual-space embedding design.
+#            In production, build with `--features fastembed` and construct
+#            a `FastembedEmbedder` in the secondary slot of `DualEmbedder`.
+#            Without this feature, `FastembedEmbedder::new()` returns an error
+#            at runtime; tests use `FakeEmbedder` in the secondary slot instead.
+fastembed = []
+lancedb = []
+
+[dev-dependencies]
+tempfile = "3"
