@@ -319,15 +319,17 @@ async fn run_once(ctx: &Ctx) -> Result<()> {
                 continue;
             }
         };
+        // On-demand: process every actionable molecule NOW, regardless of the
+        // retry-backoff window. Backoff is a daemon-pacing concern (don't hammer
+        // a flaky source every minute); `t triage` is an explicit "do it now",
+        // so `unavailable` molecules are retried immediately rather than skipped
+        // until their window elapses. (The daemon loop `tick()` still backs off.)
         let actionable = match parsed.meta.state.as_str() {
             STATE_RAW | STATE_UNAVAILABLE => true,
             STATE_TRIAGED | STATE_ATOMIZED => enrich_enabled(),
             _ => false,
         };
         if !actionable {
-            continue;
-        }
-        if !ready_for_retry(&parsed.meta, ctx.max_backoff) {
             continue;
         }
         let short_id = parsed.meta.id.chars().take(8).collect::<String>();
