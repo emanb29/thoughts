@@ -10,7 +10,7 @@ use thoughts::{
     read_gemini_key, scan_molecules, thoughts_dir, write_gemini_key, write_molecule,
 };
 use thoughts::embedding::DualEmbedder;
-use thoughts::index::{InMemoryIndex, IndexStore, rebuild_index_from_atoms};
+use thoughts::index::{IndexStore, LanceDbIndex, rebuild_index_from_atoms};
 use ulid::Ulid;
 
 #[derive(Parser)]
@@ -485,7 +485,7 @@ fn auth_all() -> Result<()> {
     let already_valid = if thoughts::doctor::gemini_key_present() {
         // Quick live probe: try to embed a single short string.
         match read_gemini_key() {
-            Ok(key) => validate_gemini_key_live(&key),
+            Ok(key) => validate_gemini_key_live(&key).is_ok(),
             Err(_) => false,
         }
     } else {
@@ -571,10 +571,11 @@ fn gemini_auth_interactive(key_path: &std::path::Path) -> eyre::Result<()> {
     // Step 4: validate with a live request.
     println!();
     println!("  Validating key against Gemini API...");
-    if !validate_gemini_key_live(&key) {
+    if let Err(why) = validate_gemini_key_live(&key) {
         eyre::bail!(
-            "key validation failed — the key did not authenticate to the Gemini API. \
-             Check it is correct and not revoked, then re-run `t auth-all`."
+            "key validation failed against the Gemini API: {why}\n   \
+             (check the key is correct/not revoked and that your account/tier \
+             can access the embedding model, then re-run `t auth-all`)"
         );
     }
     println!("  ✓ Key authenticates successfully.");
@@ -623,55 +624,44 @@ pub fn should_save_key(validates: bool, restriction_confirmed: bool) -> bool {
 
 /// Validate a Gemini API key with a live embedding request.
 ///
-/// Sends a minimal `batchEmbedContents` request and returns `true` when the
-/// API returns HTTP 200. Returns `false` on any error (network, auth, etc.).
-/// This proves the key is functional but NOT that it is restricted — we
-/// cannot read restriction status from the API response.
-fn validate_gemini_key_live(key: &str) -> bool {
+/// Sends a minimal `batchEmbedContents` request against the configured
+/// embedding model. Returns `Ok(())` on HTTP 200 with a parseable body, or
+/// `Err(reason)` carrying the real HTTP status + body snippet (or network
+/// error) so failures are diagnosable. Proves the key is functional for that
+/// model — NOT that it is restricted (the API doesn't expose that).
+fn validate_gemini_key_live(key: &str) -> Result<(), String> {
     use thoughts::embedding::{build_gemini_request, parse_gemini_response};
 
     let model = "gemini-embedding-2";
-    let texts = vec!["ping".to_string()];
-    let body = build_gemini_request(model, &texts);
+    let body = build_gemini_request(model, "ping");
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:batchEmbedContents",
-        model
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent"
     );
 
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
+    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
     rt.block_on(async {
-        let client = match reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()
-        {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        let resp = match client
+            .map_err(|e| format!("http client: {e}"))?;
+        let payload = serde_json::to_vec(&body).map_err(|e| format!("encode request: {e}"))?;
+        let resp = client
             .post(&url)
-            .query(&[("key", key)])
+            .header("x-goog-api-key", key)
             .header("content-type", "application/json")
-            .body(match serde_json::to_vec(&body) {
-                Ok(b) => b,
-                Err(_) => return false,
-            })
+            .body(payload)
             .send()
             .await
-        {
-            Ok(r) => r,
-            Err(_) => return false,
-        };
-        if !resp.status().is_success() {
-            return false;
+            .map_err(|e| format!("request to model `{model}`: {e}"))?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| format!("reading response: {e}"))?;
+        if !status.is_success() {
+            let snippet: String = String::from_utf8_lossy(&bytes).trim().chars().take(400).collect();
+            return Err(format!("HTTP {status} from model `{model}`: {snippet}"));
         }
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
-            Err(_) => return false,
-        };
-        parse_gemini_response(&bytes).is_ok()
+        parse_gemini_response(&bytes)
+            .map(|_| ())
+            .map_err(|e| format!("parsing embedding response: {e}"))
     })
 }
 
@@ -714,7 +704,7 @@ fn main() -> Result<()> {
 /// Regenerate the derived vector index from canonical atom .md files.
 ///
 /// This is a synchronous CLI command that:
-/// 1. Builds a DualEmbedder (Gemini primary + FakeEmbedder secondary).
+/// 1. Builds a DualEmbedder (Gemini primary + local fastembed secondary).
 /// 2. Scans all atom .md files under `~/thoughts/universe/atoms/`.
 /// 3. Loads molecule body text for each unique parent molecule.
 /// 4. Re-embeds everything via the DualEmbedder.
@@ -723,9 +713,9 @@ fn main() -> Result<()> {
 /// Model/granularity changes are applied by running `t rebuild` after the
 /// atoms have been updated — never by migrating the index.
 ///
-/// Note: this uses an InMemoryIndex (the index is a derived, non-persistent
-/// cache in v1). When LanceDB persistence is added (feature-gated), this
-/// command will persist the result.
+/// Writes the persistent LanceDB index under `~/thoughts/universe/index/`
+/// (the same store the daemon reads), so a rebuild regenerates the on-disk
+/// index for real rather than a discarded in-memory one.
 fn rebuild() -> Result<()> {
     let root = thoughts_dir();
     let atoms_dir = thoughts::atoms_dir(&root);
@@ -744,13 +734,16 @@ fn rebuild() -> Result<()> {
     rt.block_on(async move {
         let embedder = DualEmbedder {
             primary: Box::new(thoughts::embedding::GeminiEmbedder::default()),
-            secondary: Box::new(thoughts::embedding::FakeEmbedder::new(
-                0xcafe_babe,
-                "bge-small-en-v1.5-fake",
-                384,
-            )),
+            secondary: Box::new(
+                thoughts::embedding::FastembedEmbedder::new(
+                    thoughts::embedding::FastembedEmbedder::DEFAULT_MODEL,
+                )
+                .context("initialising local fastembed embedder")?,
+            ),
         };
-        let index: std::sync::Arc<dyn IndexStore> = std::sync::Arc::new(InMemoryIndex::new());
+        let index: std::sync::Arc<dyn IndexStore> = std::sync::Arc::new(
+            LanceDbIndex::open(thoughts::index_dir(&root)).context("opening LanceDB index")?,
+        );
 
         // Molecule body text loader: parse the molecule .md on demand.
         let root2 = root.clone();

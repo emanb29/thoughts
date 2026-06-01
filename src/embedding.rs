@@ -275,7 +275,7 @@ impl GeminiEmbedder {
 
     /// Build the full endpoint URL for the current model.
     fn endpoint_url(&self) -> String {
-        format!("{}/{}:batchEmbedContents", Self::BASE_URL, self.model)
+        format!("{}/{}:embedContent", Self::BASE_URL, self.model)
     }
 }
 
@@ -293,27 +293,34 @@ impl Embedder for GeminiEmbedder {
             // key propagates as an error here; DualEmbedder catches it and marks
             // the node gemini-pending for later backfill.
             let api_key = crate::read_gemini_key()?;
-            let body = build_gemini_request(&self.model, texts);
             let url = self.endpoint_url();
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .context("building reqwest client for Gemini")?;
-            let resp = client
-                .post(&url)
-                .query(&[("key", &api_key)])
-                .header("content-type", "application/json")
-                .body(serde_json::to_vec(&body).context("serializing Gemini request")?)
-                .send()
-                .await
-                .context("POST to Gemini embeddings API")?;
-            let status = resp.status();
-            let bytes = resp.bytes().await.context("reading Gemini response body")?;
-            if !status.is_success() {
-                let body_str = String::from_utf8_lossy(&bytes);
-                eyre::bail!("Gemini API {status}: {body_str}");
+            // embedContent embeds one Content per call, so we issue one request
+            // per text (sequential — fine at personal scale) and collect the
+            // vectors in input order.
+            let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+            for text in texts {
+                let body = build_gemini_request(&self.model, text);
+                let resp = client
+                    .post(&url)
+                    .header("x-goog-api-key", &api_key)
+                    .header("content-type", "application/json")
+                    .body(serde_json::to_vec(&body).context("serializing Gemini request")?)
+                    .send()
+                    .await
+                    .context("POST to Gemini embeddings API")?;
+                let status = resp.status();
+                let bytes = resp.bytes().await.context("reading Gemini response body")?;
+                if !status.is_success() {
+                    let body_str = String::from_utf8_lossy(&bytes);
+                    eyre::bail!("Gemini API {status}: {body_str}");
+                }
+                out.push(parse_gemini_response(&bytes)?);
             }
-            parse_gemini_response(&bytes)
+            Ok(out)
         })
     }
 
@@ -322,25 +329,18 @@ impl Embedder for GeminiEmbedder {
     }
 }
 
-/// Build the JSON request body for the Gemini `batchEmbedContents` endpoint.
+/// Build the JSON request body for the Gemini `embedContent` endpoint (one
+/// text). Pure — no I/O — so the request shape is unit-testable.
 ///
-/// Pure — no I/O — so the request shape is unit-testable.
-///
-/// Reference:
-/// <https://ai.google.dev/api/embeddings#method:-models.batchembedcontents>
-pub fn build_gemini_request(model: &str, texts: &[String]) -> serde_json::Value {
-    let requests: Vec<serde_json::Value> = texts
-        .iter()
-        .map(|t| {
-            serde_json::json!({
-                "model": format!("models/{model}"),
-                "content": {
-                    "parts": [{"text": t}]
-                }
-            })
-        })
-        .collect();
-    serde_json::json!({ "requests": requests })
+/// The multimodal `gemini-embedding-2` model uses the singular `embedContent`
+/// method with a flat `{model, content}` body (NOT `batchEmbedContents` with a
+/// `{requests:[...]}` wrapper, which it rejects).
+/// Reference: <https://ai.google.dev/gemini-api/docs/embeddings>
+pub fn build_gemini_request(model: &str, text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": format!("models/{model}"),
+        "content": { "parts": [{"text": text}] }
+    })
 }
 
 /// Parse a successful `batchEmbedContents` response body into float vectors.
@@ -356,31 +356,23 @@ pub fn build_gemini_request(model: &str, texts: &[String]) -> serde_json::Value 
 /// ```
 ///
 /// Pure — no network — so it is unit-testable on sample bytes.
-pub fn parse_gemini_response(body: &[u8]) -> eyre::Result<Vec<Vec<f32>>> {
+pub fn parse_gemini_response(body: &[u8]) -> eyre::Result<Vec<f32>> {
     let v: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| eyre::eyre!("Gemini response JSON parse: {e}"))?;
-    let embeddings = v
-        .get("embeddings")
-        .and_then(|e| e.as_array())
-        .ok_or_else(|| eyre::eyre!("Gemini response missing 'embeddings' array:\n{v}"))?;
-    let mut result = Vec::with_capacity(embeddings.len());
-    for (i, emb) in embeddings.iter().enumerate() {
-        let values = emb
-            .get("values")
-            .and_then(|vals| vals.as_array())
-            .ok_or_else(|| eyre::eyre!("embeddings[{i}] missing 'values' array"))?;
-        let vec: Vec<f32> = values
-            .iter()
-            .enumerate()
-            .map(|(j, v)| {
-                v.as_f64()
-                    .map(|f| f as f32)
-                    .ok_or_else(|| eyre::eyre!("embeddings[{i}].values[{j}] is not a float"))
-            })
-            .collect::<eyre::Result<Vec<f32>>>()?;
-        result.push(vec);
-    }
-    Ok(result)
+    let values = v
+        .get("embedding")
+        .and_then(|e| e.get("values"))
+        .and_then(|vals| vals.as_array())
+        .ok_or_else(|| eyre::eyre!("Gemini response missing 'embedding.values':\n{v}"))?;
+    values
+        .iter()
+        .enumerate()
+        .map(|(j, x)| {
+            x.as_f64()
+                .map(|f| f as f32)
+                .ok_or_else(|| eyre::eyre!("embedding.values[{j}] is not a float"))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -801,51 +793,32 @@ mod embedding_tests {
 
     #[test]
     fn build_gemini_request_shape() {
-        let texts = vec!["hello".to_string(), "world".to_string()];
-        let body = build_gemini_request("gemini-embedding-2", &texts);
-        let requests = body["requests"].as_array().unwrap();
-        assert_eq!(requests.len(), 2, "one request element per text");
-        // Each request must carry the model prefixed with "models/".
-        for req in requests {
-            let model = req["model"].as_str().unwrap();
-            assert!(
-                model.starts_with("models/"),
-                "model field must be 'models/<name>', got: {model}"
-            );
-            assert!(model.contains("gemini-embedding-2"));
-            // Must have content.parts[0].text.
-            let part = &req["content"]["parts"][0];
-            assert!(part["text"].as_str().is_some(), "parts[0].text must be present");
-        }
+        let body = build_gemini_request("gemini-embedding-2", "hello");
+        let model = body["model"].as_str().unwrap();
+        assert!(
+            model.starts_with("models/"),
+            "model field must be 'models/<name>', got: {model}"
+        );
+        assert!(model.contains("gemini-embedding-2"));
+        // Flat embedContent body: content.parts[0].text (no `requests` wrapper).
+        assert!(body.get("requests").is_none(), "embedContent body must NOT wrap in `requests`");
+        assert_eq!(body["content"]["parts"][0]["text"], "hello");
     }
 
     #[test]
-    fn build_gemini_request_texts_in_order() {
-        let texts = vec!["alpha".to_string(), "beta".to_string()];
-        let body = build_gemini_request("gemini-embedding-2", &texts);
-        let requests = body["requests"].as_array().unwrap();
-        assert_eq!(requests[0]["content"]["parts"][0]["text"], "alpha");
-        assert_eq!(requests[1]["content"]["parts"][0]["text"], "beta");
-    }
-
-    #[test]
-    fn parse_gemini_response_extracts_vectors() {
+    fn parse_gemini_response_extracts_vector() {
         let response = serde_json::json!({
-            "embeddings": [
-                { "values": [0.1_f64, 0.2_f64, 0.3_f64] },
-                { "values": [0.4_f64, 0.5_f64, 0.6_f64] }
-            ]
+            "embedding": { "values": [0.1_f64, 0.2_f64, 0.3_f64] }
         });
         let bytes = serde_json::to_vec(&response).unwrap();
-        let vecs = parse_gemini_response(&bytes).unwrap();
-        assert_eq!(vecs.len(), 2);
-        assert_eq!(vecs[0].len(), 3);
-        assert!((vecs[0][0] - 0.1).abs() < 1e-5);
-        assert!((vecs[1][2] - 0.6).abs() < 1e-5);
+        let vec = parse_gemini_response(&bytes).unwrap();
+        assert_eq!(vec.len(), 3);
+        assert!((vec[0] - 0.1).abs() < 1e-5);
+        assert!((vec[2] - 0.3).abs() < 1e-5);
     }
 
     #[test]
-    fn parse_gemini_response_errors_on_missing_embeddings() {
+    fn parse_gemini_response_errors_on_missing_embedding() {
         let bad = br#"{"error": "unauthorized"}"#;
         assert!(parse_gemini_response(bad).is_err());
     }
@@ -853,7 +826,7 @@ mod embedding_tests {
     #[test]
     fn parse_gemini_response_errors_on_non_float_value() {
         let bad = serde_json::json!({
-            "embeddings": [{ "values": ["not-a-float"] }]
+            "embedding": { "values": ["not-a-float"] }
         });
         let bytes = serde_json::to_vec(&bad).unwrap();
         assert!(parse_gemini_response(&bytes).is_err());
