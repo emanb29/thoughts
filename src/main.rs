@@ -23,6 +23,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Capture a new molecule into the inbox.
+    #[command(visible_alias = "save")]
     Add {
         /// Thought text, URL, or (with --source file) a file path. Bare words
         /// are joined with spaces, so `t add my thought` == `t add 'my thought'`.
@@ -70,6 +71,20 @@ enum Cmd {
     /// all pipeline phases) with rich progress output. Equivalent to starting
     /// the daemon with `--once`, but friendlier for interactive use.
     Triage,
+    /// Find molecules and atoms related to a concept (semantic kNN over the
+    /// embedding index). The concept is embedded with Gemini when reachable
+    /// (the multimodal primary space), otherwise the local text-only fallback;
+    /// results are the nearest nodes by cosine similarity. (Concept-tier
+    /// "particles" are not built yet, so this searches atoms + molecules.)
+    #[command(name = "search", visible_alias = "find")]
+    Search {
+        /// The concept to search for. Bare words are joined (like `t add`),
+        /// so `t search machine learning` works without quotes.
+        query: Vec<String>,
+        /// Maximum number of results to return.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
 }
 
 #[derive(Copy, Clone, ValueEnum, Serialize)]
@@ -705,6 +720,7 @@ fn main() -> Result<()> {
         Cmd::AuthAll => auth_all(),
         Cmd::Rebuild => rebuild(),
         Cmd::Triage => triage(),
+        Cmd::Search { query, limit } => search(query, limit),
     }
 }
 
@@ -824,6 +840,130 @@ fn rebuild() -> Result<()> {
     })?;
 
     Ok(())
+}
+
+/// Semantic search: find the atoms/molecules nearest a concept.
+///
+/// Embeds the query with Gemini (the multimodal primary space) when reachable,
+/// otherwise the local text-only fallback (per the dual-embedding design), then
+/// runs a cosine kNN over the persistent LanceDB index. The search space MUST
+/// match the embedder that produced the query vector (cross-model cosine is
+/// meaningless). Each hit's display text is read from its canonical `.md`.
+fn search(query_words: Vec<String>, limit: usize) -> Result<()> {
+    use thoughts::embedding::{Embedder, EmbeddingSpace, FastembedEmbedder, GeminiEmbedder};
+
+    let concept = query_words.join(" ").trim().to_string();
+    eyre::ensure!(
+        !concept.is_empty(),
+        "search needs a concept, e.g. `t search machine learning`"
+    );
+    let limit = limit.max(1);
+    let root = thoughts_dir();
+    let atoms = thoughts::atoms_dir(&root);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime for search")?;
+
+    rt.block_on(async move {
+        let q = vec![concept.clone()];
+        let gemini = GeminiEmbedder::default();
+        let (space, qvec, space_label) = match gemini.embed(&q).await {
+            Ok(mut v) if !v.is_empty() => {
+                (EmbeddingSpace::Primary, v.remove(0), "gemini (primary)")
+            }
+            _ => {
+                eprintln!("(gemini unavailable — searching the local text-only space)");
+                let local = FastembedEmbedder::new(FastembedEmbedder::DEFAULT_MODEL)
+                    .context("initialising local fallback embedder")?;
+                let mut v = local.embed(&q).await.context("local embed of query")?;
+                eyre::ensure!(!v.is_empty(), "local embedder returned no vector");
+                (EmbeddingSpace::Secondary, v.remove(0), "local fastembed (fallback)")
+            }
+        };
+
+        let index = thoughts::index::LanceDbIndex::open(thoughts::index_dir(&root))
+            .context("opening LanceDB index")?;
+        // exclude_id "" — the query is not itself a node in the index.
+        let hits = index.knn(&qvec, space, limit, "").await.context("kNN query")?;
+
+        if hits.is_empty() {
+            println!(
+                "No matches in the {space_label} space. Is the index built? Run `t triage` or `t rebuild`."
+            );
+            return Ok::<(), eyre::Report>(());
+        }
+
+        println!("Top {} for \"{concept}\"  [{space_label}]", hits.len());
+        for (i, (id, sim)) in hits.iter().enumerate() {
+            let (tier, ulid) = split_node_id(id).unwrap_or(("?", id.as_str()));
+            match tier {
+                "atom" => match thoughts::parse_atom(&atoms.join(format!("{ulid}.md"))) {
+                    Ok(a) => {
+                        println!("{:>2}. {sim:.3} [atom]     {}", i + 1, truncate(&a.meta.text, 100));
+                        println!("        \u{21b3} from molecule {}", a.meta.molecule_id);
+                    }
+                    Err(_) => println!("{:>2}. {sim:.3} [atom]     (file {ulid} missing)", i + 1),
+                },
+                "molecule" => println!(
+                    "{:>2}. {sim:.3} [molecule] {}",
+                    i + 1,
+                    truncate(&molecule_preview(&root, ulid), 100)
+                ),
+                other => println!("{:>2}. {sim:.3} [{other}] {ulid}", i + 1),
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Split a node id (`"atom:<ulid>"` / `"molecule:<ulid>"`) into (tier, ulid).
+fn split_node_id(id: &str) -> Option<(&str, &str)> {
+    id.split_once(':')
+}
+
+/// One-line, length-bounded preview of a string (whitespace runs collapsed).
+fn truncate(s: &str, max: usize) -> String {
+    let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max {
+        one_line
+    } else {
+        let head: String = one_line.chars().take(max).collect();
+        format!("{head}\u{2026}")
+    }
+}
+
+/// Best-effort molecule body preview by ULID (searches inbox + universe).
+fn molecule_preview(root: &Path, ulid: &str) -> String {
+    for dir in thoughts::molecule_dirs(root) {
+        if let Ok(parsed) = thoughts::parse_molecule(&dir.join(format!("{ulid}.md"))) {
+            return parsed.body;
+        }
+    }
+    format!("(molecule {ulid} missing)")
+}
+
+#[cfg(test)]
+mod search_helper_tests {
+    use super::{split_node_id, truncate};
+
+    #[test]
+    fn split_node_id_parses_tier_and_ulid() {
+        assert_eq!(split_node_id("atom:01ABC"), Some(("atom", "01ABC")));
+        assert_eq!(split_node_id("molecule:01XYZ"), Some(("molecule", "01XYZ")));
+        assert_eq!(split_node_id("nocolon"), None);
+    }
+
+    #[test]
+    fn truncate_collapses_whitespace_and_bounds_length() {
+        assert_eq!(truncate("  a\n b   c ", 100), "a b c");
+        let long = "x".repeat(200);
+        let t = truncate(&long, 10);
+        assert_eq!(t.chars().count(), 11); // 10 chars + ellipsis
+        assert!(t.ends_with('\u{2026}'));
+    }
 }
 
 #[cfg(test)]
