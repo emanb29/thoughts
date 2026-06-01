@@ -2612,16 +2612,13 @@ mod base64_tests {
 #[cfg(test)]
 mod triage_logic_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use thoughts::parse_molecule;
 
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn tmp_dir() -> std::path::PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let d = std::env::temp_dir().join(format!("tu-triage-test-{}-{}", std::process::id(), n));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    /// Fresh temp dir for one test. The caller **must** bind the returned
+    /// `TempDir` to a local variable for the duration of the test — dropping
+    /// it early deletes the directory.
+    fn tmp_dir() -> tempfile::TempDir {
+        tempfile::TempDir::new().expect("create temp dir")
     }
 
     fn raw_mol(source: &str, origin: Option<&str>) -> Molecule {
@@ -2743,7 +2740,8 @@ mod triage_logic_tests {
     // Design decision: triage outcomes drive raw -> triaged / needs_auth /
     // dead / unavailable, and unavailable escalates to dead at max_attempts.
     fn apply_and_reload(outcome: Outcome, mut starting: Molecule, max_attempts: u32) -> Molecule {
-        let dir = tmp_dir();
+        let _dir = tmp_dir();
+        let dir = _dir.path();
         let path = dir.join(format!("{}.md", starting.id));
         starting.id = path.file_stem().unwrap().to_str().unwrap().to_string();
         apply(&path, starting, "body".into(), outcome, max_attempts).expect("apply");
@@ -3022,10 +3020,11 @@ mod triage_logic_tests {
 
     #[tokio::test]
     async fn triaged_molecule_atomizes_with_fake_extractor() {
-        let dir = tmp_dir();
+        let _dir = tmp_dir();
+        let dir = _dir.path();
         let atoms = dir.join("atoms");
         let blobs = dir.join("blobs");
-        let (path, mol) = triaged_mol_in(&dir);
+        let (path, mol) = triaged_mol_in(dir);
         let ctx = test_ctx(thoughts::extraction::FakeExtractor);
 
         let outcome = atomize_molecule(&ctx, &mol, &blobs, &atoms).await;
@@ -3093,10 +3092,11 @@ mod triage_logic_tests {
             fn model_name(&self) -> String { "none".to_string() }
         }
 
-        let dir = tmp_dir();
+        let _dir = tmp_dir();
+        let dir = _dir.path();
         let atoms = dir.join("atoms");
         let blobs = dir.join("blobs");
-        let (path, mol) = triaged_mol_in(&dir);
+        let (path, mol) = triaged_mol_in(dir);
         let ctx = test_ctx(FailExtractor);
 
         let outcome = atomize_molecule(&ctx, &mol, &blobs, &atoms).await;
@@ -3129,10 +3129,11 @@ mod triage_logic_tests {
             fn model_name(&self) -> String { "none".to_string() }
         }
 
-        let dir = tmp_dir();
+        let _dir = tmp_dir();
+        let dir = _dir.path();
         let atoms = dir.join("atoms");
         let blobs = dir.join("blobs");
-        let (path, mut mol) = triaged_mol_in(&dir);
+        let (path, mut mol) = triaged_mol_in(dir);
         mol.attempts = Some(7); // next attempt is the 8th (max)
         mol.first_attempt_at = Some("2026-01-01T00:00:00Z".into());
         thoughts::write_molecule(&path, &mol, "body").unwrap();
@@ -3148,7 +3149,8 @@ mod triage_logic_tests {
 
     #[tokio::test]
     async fn re_extraction_skipped_when_blob_unchanged() {
-        let dir = tmp_dir();
+        let _dir = tmp_dir();
+        let dir = _dir.path();
         let atoms = dir.join("atoms");
         let blobs = dir.join("blobs");
 
@@ -3182,7 +3184,8 @@ mod triage_logic_tests {
 
     #[tokio::test]
     async fn re_extraction_runs_when_blob_changes() {
-        let dir = tmp_dir();
+        let _dir = tmp_dir();
+        let dir = _dir.path();
         let atoms = dir.join("atoms");
         let blobs = dir.join("blobs");
 
@@ -3243,9 +3246,10 @@ mod triage_logic_tests {
 
     #[tokio::test]
     async fn atomized_molecule_links_with_fake_embedder() {
-        let dir = tmp_dir();
+        let _dir = tmp_dir();
+        let dir = _dir.path();
         let atoms = dir.join("atoms");
-        let (path, mol) = atomized_mol_in(&dir, &atoms);
+        let (path, mol) = atomized_mol_in(dir, &atoms);
         let ctx = test_ctx(thoughts::extraction::FakeExtractor);
 
         let outcome = do_link_molecule(&ctx, &mol, "linked body text.", &atoms).await;
@@ -3270,9 +3274,10 @@ mod triage_logic_tests {
     #[tokio::test]
     async fn link_failure_produces_unavailable() {
         use thoughts::embedding::FakeEmbedder;
-        let dir = tmp_dir();
+        let _dir = tmp_dir();
+        let dir = _dir.path();
         let atoms = dir.join("atoms");
-        let (path, mol) = atomized_mol_in(&dir, &atoms);
+        let (path, mol) = atomized_mol_in(dir, &atoms);
 
         // Both primary and secondary fail -> secondary must succeed, primary may fail.
         // To force a link failure, we can make the secondary embedder fail
@@ -3308,9 +3313,10 @@ mod triage_logic_tests {
 
     #[tokio::test]
     async fn linked_nodes_appear_in_index() {
-        let dir = tmp_dir();
+        let _dir = tmp_dir();
+        let dir = _dir.path();
         let atoms = dir.join("atoms");
-        let (_, mol) = atomized_mol_in(&dir, &atoms);
+        let (_, mol) = atomized_mol_in(dir, &atoms);
         let ctx = test_ctx(thoughts::extraction::FakeExtractor);
 
         let outcome = do_link_molecule(&ctx, &mol, "linked body text.", &atoms).await;

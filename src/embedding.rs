@@ -421,15 +421,23 @@ pub fn parse_gemini_response(body: &[u8]) -> eyre::Result<Vec<Vec<f32>>> {
 pub struct FastembedEmbedder {
     /// BGE model variant identifier, e.g. `"bge-small-en-v1.5"`.
     pub model: String,
+    /// The underlying fastembed model, wrapped in a Mutex because
+    /// `TextEmbedding::embed` takes `&mut self` but our trait requires `&self`.
+    /// The Mutex provides interior mutability while keeping the type `Send + Sync`.
     #[cfg(feature = "fastembed")]
-    inner: fastembed::TextEmbedding,
+    inner: std::sync::Mutex<fastembed::TextEmbedding>,
 }
 
 impl FastembedEmbedder {
     /// The default BGE model used for local embeddings.
+    ///
+    /// BGE-small-en-v1.5 produces 384-dimensional vectors.
     pub const DEFAULT_MODEL: &'static str = "bge-small-en-v1.5";
 
     /// Construct a `FastembedEmbedder`.
+    ///
+    /// On first use, `fastembed` downloads the ONNX model weights from Hugging
+    /// Face Hub and caches them locally. Subsequent constructions are offline.
     ///
     /// When the `"fastembed"` feature is disabled this always returns an
     /// error so callers can decide whether to fall back to a fake at startup.
@@ -438,12 +446,11 @@ impl FastembedEmbedder {
         let model_str = model.into();
         #[cfg(feature = "fastembed")]
         {
-            use eyre::Context as _;
             let init_options = fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
                 .with_show_download_progress(false);
             let inner = fastembed::TextEmbedding::try_new(init_options)
-                .context("initialising fastembed TextEmbedding")?;
-            return Ok(Self { model: model_str, inner });
+                .map_err(|e| eyre::eyre!("initialising fastembed TextEmbedding: {e}"))?;
+            return Ok(Self { model: model_str, inner: std::sync::Mutex::new(inner) });
         }
         #[cfg(not(feature = "fastembed"))]
         Err(eyre::eyre!(
@@ -460,15 +467,17 @@ impl Embedder for FastembedEmbedder {
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<Vec<f32>>>> + Send + 'a>> {
         #[cfg(feature = "fastembed")]
         {
-            use eyre::Context as _;
-            let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            // fastembed is synchronous; wrap in spawn_blocking.
-            // SAFETY: fastembed is Send + Sync when used correctly.
-            let embeddings = self
-                .inner
-                .embed(text_refs, None)
-                .context("fastembed embed");
-            return Box::pin(async move { embeddings });
+            // fastembed::TextEmbedding::embed is synchronous (ONNX runtime).
+            // We lock the Mutex to get `&mut TextEmbedding` from `&self`, then
+            // run the embedding inline. The lock is held only for the duration
+            // of the synchronous embed call, not across an await point.
+            let result = self.inner.lock()
+                .map_err(|_| eyre::eyre!("fastembed inner mutex poisoned"))
+                .and_then(|mut guard| {
+                    guard.embed(texts.iter().map(String::as_str).collect::<Vec<_>>(), None)
+                        .map_err(|e| eyre::eyre!("fastembed embed: {e}"))
+                });
+            return Box::pin(async move { result });
         }
         #[cfg(not(feature = "fastembed"))]
         {
@@ -917,6 +926,126 @@ mod embedding_tests {
             primary_model_id: "p".into(),
             secondary_model_id: "s".into(),
         };
+        assert!(!r.is_gemini_pending());
+    }
+
+    // ---- FastembedEmbedder (feature-gated) --------------------------------
+    //
+    // These tests require the 'fastembed' feature AND a network connection
+    // on first run (to download the BGE-small-en-v1.5 model from Hugging Face
+    // Hub into the local cache). After the first download the model is cached
+    // on disk and subsequent runs are offline.
+    //
+    // Run with:
+    //   cargo test --features fastembed -- --include-ignored fastembed
+    //
+    // The tests are `#[ignore]` so they don't block CI (which has no network
+    // access or model cache). They remain fully compilable at all times when
+    // the 'fastembed' feature is enabled.
+
+    /// BGE-small-en-v1.5 produces 384-dimensional vectors.
+    const BGE_SMALL_DIM: usize = 384;
+
+    /// Verify that `FastembedEmbedder::new` constructs successfully, that
+    /// `model_id()` reflects the expected BGE model name, and that embedding
+    /// a pair of strings returns the correct shape.
+    ///
+    /// # Why ignored
+    /// Requires downloading ~130 MB ONNX model from Hugging Face on first run.
+    #[cfg(feature = "fastembed")]
+    #[tokio::test]
+    #[ignore = "requires fastembed model download (~130 MB) on first run"]
+    async fn fastembed_embedder_constructs_and_embeds() {
+        let embedder = FastembedEmbedder::new(FastembedEmbedder::DEFAULT_MODEL)
+            .expect("FastembedEmbedder::new should succeed with fastembed feature");
+
+        assert_eq!(
+            embedder.model_id(),
+            FastembedEmbedder::DEFAULT_MODEL,
+            "model_id() must reflect the BGE model name"
+        );
+
+        let texts = vec![
+            "Rust is a systems programming language.".to_string(),
+            "Embeddings capture semantic meaning.".to_string(),
+        ];
+        let vecs = embedder.embed(&texts).await
+            .expect("embed should succeed with fastembed feature");
+
+        assert_eq!(vecs.len(), 2, "one vector per input text");
+        assert_eq!(vecs[0].len(), BGE_SMALL_DIM, "BGE-small produces 384-dim vectors");
+        assert_eq!(vecs[1].len(), BGE_SMALL_DIM, "BGE-small produces 384-dim vectors");
+    }
+
+    /// Verify that embedding the same text twice yields identical vectors
+    /// (determinism is a hard requirement for the derived-and-rebuildable design).
+    ///
+    /// # Why ignored
+    /// Requires downloading ~130 MB ONNX model from Hugging Face on first run.
+    #[cfg(feature = "fastembed")]
+    #[tokio::test]
+    #[ignore = "requires fastembed model download (~130 MB) on first run"]
+    async fn fastembed_embedder_is_deterministic() {
+        let embedder = FastembedEmbedder::new(FastembedEmbedder::DEFAULT_MODEL)
+            .expect("FastembedEmbedder::new should succeed with fastembed feature");
+
+        let text = vec!["The quick brown fox jumps over the lazy dog.".to_string()];
+        let v1 = embedder.embed(&text).await.expect("first embed");
+        let v2 = embedder.embed(&text).await.expect("second embed");
+
+        assert_eq!(v1, v2, "fastembed must produce identical vectors for the same input");
+    }
+
+    /// Verify that `FastembedEmbedder::new` returns an error when the feature
+    /// is DISABLED (the stub path). This test runs in the default (no-feature)
+    /// build and confirms the runtime guard is in place.
+    #[cfg(not(feature = "fastembed"))]
+    #[test]
+    fn fastembed_embedder_new_errors_without_feature() {
+        let result = FastembedEmbedder::new(FastembedEmbedder::DEFAULT_MODEL);
+        assert!(
+            result.is_err(),
+            "FastembedEmbedder::new must return Err when the 'fastembed' feature is off"
+        );
+        let msg = result.err().unwrap().to_string();
+        assert!(
+            msg.contains("fastembed"),
+            "error message should mention the 'fastembed' feature, got: {msg}"
+        );
+    }
+
+    /// DualEmbedder with a `FastembedEmbedder` in the secondary slot works
+    /// correctly: both primary and secondary vectors are produced, the model_ids
+    /// are correctly reported, and the vectors are distinct (different spaces).
+    ///
+    /// # Why ignored
+    /// Requires downloading ~130 MB ONNX model from Hugging Face on first run.
+    #[cfg(feature = "fastembed")]
+    #[tokio::test]
+    #[ignore = "requires fastembed model download (~130 MB) on first run"]
+    async fn dual_embedder_with_fastembed_secondary() {
+        let dual = DualEmbedder {
+            primary: Box::new(FakeEmbedder::new(1, "fake-primary", 8)),
+            secondary: Box::new(
+                FastembedEmbedder::new(FastembedEmbedder::DEFAULT_MODEL)
+                    .expect("FastembedEmbedder in secondary slot"),
+            ),
+        };
+
+        let texts = vec!["knowledge graphs connect ideas".to_string()];
+        let results = dual.embed_dual(&texts).await.expect("embed_dual");
+
+        assert_eq!(results.len(), 1);
+        let r = &results[0];
+
+        // Primary (fake, dim=8) is always present when the primary is up.
+        assert!(r.primary.is_some(), "primary must be Some");
+        assert_eq!(r.primary.as_ref().unwrap().len(), 8, "fake primary is 8-dim");
+
+        // Secondary (fastembed, dim=384) is always present.
+        assert_eq!(r.secondary.len(), BGE_SMALL_DIM, "fastembed secondary is 384-dim");
+
+        assert_eq!(r.secondary_model_id, FastembedEmbedder::DEFAULT_MODEL);
         assert!(!r.is_gemini_pending());
     }
 }

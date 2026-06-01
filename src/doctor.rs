@@ -54,14 +54,83 @@ impl PrereqStatus {
 /// Run every check. Order: `gh`, `yt-dlp` (with `uv`/`uvx` fallback
 /// awareness), `ffmpeg`, `gdrive-mcp` (presence of `npx` so we can
 /// later spawn the MCP server -- auth status is probed only at daemon
-/// startup since it requires actually talking to the server).
+/// startup since it requires actually talking to the server), `claude`
+/// (for Tier-1 atom extraction), `gemini-key` (for primary embeddings).
 pub fn check_all() -> Vec<Prereq> {
     vec![
         check_gh(),
         check_yt_dlp(),
         check_ffmpeg(),
         check_gdrive_mcp(),
+        check_claude_cli(),
+        check_gemini_key(),
     ]
+}
+
+/// Check whether the `claude` CLI is on PATH. This is the default LLM
+/// backend used by [`ClaudeCliExtractor`] for Tier-1 atom extraction.
+/// The check is presence-only: we don't run an actual extraction to verify
+/// auth because that would incur cost and latency.
+fn check_claude_cli() -> Prereq {
+    let version = run_version("claude", &["--version"]);
+    let (status, note) = match &version {
+        Some(_) => (
+            PrereqStatus::Present,
+            Some("atom extractor ready".into()),
+        ),
+        None => (PrereqStatus::Missing, None),
+    };
+    Prereq {
+        name: "claude",
+        status,
+        version,
+        note,
+        purpose: "Tier-1 LLM atom extraction (ClaudeCliExtractor default backend)",
+    }
+}
+
+/// Check whether a Gemini / Google AI Studio API key is present in the
+/// environment. Either `GEMINI_API_KEY` or `GOOGLE_API_KEY` is accepted
+/// (GeminiEmbedder checks both). The key is used for primary
+/// `gemini-embedding-2` vectors; the local secondary (fastembed) always
+/// runs and is used as a fallback when this key is absent or the service
+/// is unreachable.
+pub fn check_gemini_key() -> Prereq {
+    let present = gemini_key_present();
+    let which = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|_| "GEMINI_API_KEY")
+        .or_else(|| std::env::var("GOOGLE_API_KEY").ok().map(|_| "GOOGLE_API_KEY"));
+    let (status, note) = if present {
+        (
+            PrereqStatus::Present,
+            which.map(|k| format!("set via {k}")),
+        )
+    } else {
+        (
+            PrereqStatus::Missing,
+            Some("local fastembed secondary still works; Gemini primary will be backfilled".into()),
+        )
+    };
+    Prereq {
+        name: "gemini-key",
+        status,
+        version: None,
+        note,
+        purpose: "primary Gemini embeddings (gemini-embedding-2); falls back to local fastembed",
+    }
+}
+
+/// Returns `true` when either `GEMINI_API_KEY` or `GOOGLE_API_KEY` is set
+/// to a non-empty value.
+///
+/// Extracted as a pure helper so it can be tested without exec'ing
+/// subprocesses.
+pub fn gemini_key_present() -> bool {
+    std::env::var("GEMINI_API_KEY")
+        .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
 }
 
 /// Static probe for the gdrive MCP server's prerequisites. We can't
@@ -349,6 +418,25 @@ pub fn install_suggestions(name: &str, os: Os) -> Vec<String> {
             }
             Os::Windows => vec!["winget install Gyan.FFmpeg".into()],
         },
+        "claude" => vec![
+            "Install the Claude CLI: https://docs.anthropic.com/en/docs/claude-code".into(),
+            "  macOS/Linux: npm install -g @anthropic-ai/claude-code".into(),
+            "  then: claude login  (opens browser for Anthropic account auth)".into(),
+            "Without `claude`, atom extraction is unavailable; molecules park at `triaged`.".into(),
+            "Opt out of enrichment entirely: THOUGHTS_ENRICH=0".into(),
+        ],
+        "gemini-key" => vec![
+            "Create a free Google AI Studio API key: https://aistudio.google.com/app/apikey".into(),
+            "  export GEMINI_API_KEY=<your-key>  (or GOOGLE_API_KEY=<your-key>)".into(),
+            "Without the key, Gemini primary embeddings are skipped; dual-embedding falls back".into(),
+            "  to the local fastembed secondary (bge-small-en-v1.5) for queries and linking.".into(),
+            "  Gemini vectors are backfilled automatically once the key is present.".into(),
+            "Opt out of enrichment entirely: THOUGHTS_ENRICH=0".into(),
+            "NOTE: local (secondary) embeddings + persistent index require building with:".into(),
+            "  cargo build --features fastembed   # local model (downloads ONNX on first run)".into(),
+            "  cargo build --features lancedb     # persistent Lance vector store".into(),
+            "  (lancedb needs the protobuf compiler: apt install protobuf-compiler / brew install protobuf)".into(),
+        ],
         "gdrive-mcp" => {
             let node_install = match os {
                 Os::Macos => "brew install node",
@@ -465,4 +553,182 @@ fn is_wsl() -> bool {
             lc.contains("microsoft") || lc.contains("wsl")
         })
         .unwrap_or(false)
+}
+
+// ----- Unit tests ----------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // install_suggestions: claude --------------------------------------------
+
+    #[test]
+    fn claude_suggestions_are_non_empty_on_all_os_variants() {
+        let oses = [
+            Os::Macos,
+            Os::Linux(LinuxFamily::Debian),
+            Os::Linux(LinuxFamily::Fedora),
+            Os::Linux(LinuxFamily::Arch),
+            Os::Linux(LinuxFamily::Alpine),
+            Os::Linux(LinuxFamily::Other),
+            Os::Windows,
+            Os::Unknown,
+        ];
+        for os in oses {
+            let suggestions = install_suggestions("claude", os);
+            assert!(
+                !suggestions.is_empty(),
+                "expected suggestions for claude on {:?}",
+                os
+            );
+        }
+    }
+
+    #[test]
+    fn claude_suggestions_mention_login() {
+        let suggestions = install_suggestions("claude", Os::Macos);
+        let all = suggestions.join(" ");
+        assert!(
+            all.contains("login"),
+            "expected 'login' guidance in claude suggestions: {all}"
+        );
+    }
+
+    #[test]
+    fn claude_suggestions_mention_enrich_opt_out() {
+        let suggestions = install_suggestions("claude", Os::Macos);
+        let all = suggestions.join(" ");
+        assert!(
+            all.contains("THOUGHTS_ENRICH"),
+            "expected THOUGHTS_ENRICH opt-out mention in claude suggestions: {all}"
+        );
+    }
+
+    // install_suggestions: gemini-key ----------------------------------------
+
+    #[test]
+    fn gemini_key_suggestions_are_non_empty_on_all_os_variants() {
+        let oses = [
+            Os::Macos,
+            Os::Linux(LinuxFamily::Debian),
+            Os::Linux(LinuxFamily::Other),
+            Os::Windows,
+            Os::Unknown,
+        ];
+        for os in oses {
+            let suggestions = install_suggestions("gemini-key", os);
+            assert!(
+                !suggestions.is_empty(),
+                "expected suggestions for gemini-key on {:?}",
+                os
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_key_suggestions_mention_aistudio() {
+        let suggestions = install_suggestions("gemini-key", Os::Macos);
+        let all = suggestions.join(" ");
+        assert!(
+            all.contains("aistudio.google.com"),
+            "expected AI Studio URL in gemini-key suggestions: {all}"
+        );
+    }
+
+    #[test]
+    fn gemini_key_suggestions_mention_fastembed_fallback() {
+        let suggestions = install_suggestions("gemini-key", Os::Macos);
+        let all = suggestions.join(" ");
+        assert!(
+            all.contains("fastembed"),
+            "expected fastembed fallback mention in gemini-key suggestions: {all}"
+        );
+    }
+
+    #[test]
+    fn gemini_key_suggestions_mention_lancedb_feature() {
+        let suggestions = install_suggestions("gemini-key", Os::Macos);
+        let all = suggestions.join(" ");
+        assert!(
+            all.contains("lancedb"),
+            "expected --features lancedb mention in gemini-key suggestions: {all}"
+        );
+    }
+
+    // gemini_key_present -----------------------------------------------------
+
+    #[test]
+    fn gemini_key_absent_when_neither_var_set() {
+        // This test relies on neither GEMINI_API_KEY nor GOOGLE_API_KEY being
+        // set in the CI environment. If they are set (e.g. on a dev machine
+        // with a real key), the test is skipped to avoid false failures.
+        let gemini_set = std::env::var("GEMINI_API_KEY").is_ok();
+        let google_set = std::env::var("GOOGLE_API_KEY").is_ok();
+        if gemini_set || google_set {
+            // Can't make this assertion — at least one key is set.
+            return;
+        }
+        assert!(!gemini_key_present());
+    }
+
+    // check_all cardinality --------------------------------------------------
+
+    #[test]
+    fn check_all_includes_claude_and_gemini_entries() {
+        let prereqs = check_all();
+        let names: Vec<_> = prereqs.iter().map(|p| p.name).collect();
+        assert!(
+            names.contains(&"claude"),
+            "check_all should include 'claude' prereq; got: {names:?}"
+        );
+        assert!(
+            names.contains(&"gemini-key"),
+            "check_all should include 'gemini-key' prereq; got: {names:?}"
+        );
+    }
+
+    // check_claude_cli -------------------------------------------------------
+
+    #[test]
+    fn claude_prereq_has_correct_purpose() {
+        let p = check_claude_cli();
+        assert_eq!(p.name, "claude");
+        assert!(
+            p.purpose.contains("atom"),
+            "purpose should mention atom extraction: {}",
+            p.purpose
+        );
+    }
+
+    // check_gemini_key -------------------------------------------------------
+
+    #[test]
+    fn gemini_prereq_has_correct_purpose() {
+        let p = check_gemini_key();
+        assert_eq!(p.name, "gemini-key");
+        assert!(
+            p.purpose.contains("Gemini"),
+            "purpose should mention Gemini: {}",
+            p.purpose
+        );
+    }
+
+    #[test]
+    fn gemini_prereq_missing_has_fallback_note() {
+        // When the key is absent the note should reassure the user that local
+        // fastembed still works.
+        let gemini_set = std::env::var("GEMINI_API_KEY").is_ok();
+        let google_set = std::env::var("GOOGLE_API_KEY").is_ok();
+        if gemini_set || google_set {
+            return; // key present — this branch isn't reached
+        }
+        let p = check_gemini_key();
+        assert!(matches!(p.status, PrereqStatus::Missing));
+        let note = p.note.unwrap_or_default();
+        assert!(
+            note.contains("fastembed") || note.contains("fallback"),
+            "missing gemini-key note should mention fallback: {note}"
+        );
+    }
 }

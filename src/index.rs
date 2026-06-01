@@ -409,25 +409,59 @@ impl IndexStore for InMemoryIndex {
 // The type is always defined (feature-unconditional) so that code which
 // references it compiles everywhere. The feature gate covers the actual
 // lancedb dependency and its impl.
+//
+// STORAGE LAYOUT
+// ==============
+// Two LanceDB tables live under `<dir>/`:
+//
+//   "nodes" table — one row per IndexNode
+//     id                 Utf8         node id ("atom:<ulid>" or "molecule:<ulid>")
+//     tier               Utf8         "atom" | "molecule"
+//     has_primary        Boolean      true when primary_vec is set
+//     primary_vec        Utf8         JSON-encoded f32 array (null when pending)
+//     primary_model_id   Utf8
+//     secondary_vec      Utf8         JSON-encoded f32 array (always present)
+//     secondary_model_id Utf8
+//
+//   "edges" table — one row per Edge
+//     from_id            Utf8
+//     to_id              Utf8
+//     similarity         Float32
+//     space              Utf8         "primary" | "secondary"
+//     high_confidence    Boolean
+//
+// Vectors are stored as JSON strings rather than FixedSizeList columns so we
+// don't need to know the embedding dimension at schema-creation time (the dim
+// is model-specific and can change across rebuilds). kNN is brute-force in
+// Rust (personal-scale: <10 k nodes; sub-ms); no ANN index is needed.
+//
+// Upsert semantics: merge_insert on "id" (nodes) or "from_id"+"to_id"+"space"
+// (edges) — when matched update all, when not matched insert.
 
-/// LanceDB-backed index store.
+/// LanceDB-backed [`IndexStore`].
 ///
-/// Stores per-space vector columns in LanceDB datasets under
-/// `<index_dir>/`. A separate edges table holds link-graph edges.
+/// Persists the dual-space vector index and link-graph edges in a LanceDB
+/// dataset directory. Both tables are lazily created on first write.
 ///
-/// **Requires the `"lancedb"` Cargo feature.** Without this feature,
-/// `LanceDbIndex::open()` returns an error at runtime. Tests and the default
-/// build use `InMemoryIndex` instead.
+/// **Requires the `"lancedb"` Cargo feature.** Without it,
+/// [`LanceDbIndex::open`] returns an error at runtime. All tests and the
+/// default build use [`InMemoryIndex`] instead.
+#[derive(Debug)]
 pub struct LanceDbIndex {
     /// Path to the LanceDB dataset directory.
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "lancedb"), allow(dead_code))]
     dir: std::path::PathBuf,
 }
 
 impl LanceDbIndex {
-    /// Open (or create) the LanceDB index at `dir`.
+    /// Open (or create) the LanceDB index rooted at `dir`.
     ///
-    /// When the `"lancedb"` feature is disabled this always returns an error.
+    /// This is a sync constructor — it only creates the directory on disk.
+    /// The actual LanceDB connection is opened per-call inside each async
+    /// method (cheap: LanceDB connect just opens the directory handle).
+    ///
+    /// Returns an error when the `"lancedb"` feature is disabled; callers
+    /// should use [`InMemoryIndex`] in that case.
     #[allow(unused_variables)]
     pub fn open(dir: impl Into<std::path::PathBuf>) -> eyre::Result<Self> {
         #[cfg(feature = "lancedb")]
@@ -440,33 +474,400 @@ impl LanceDbIndex {
         #[cfg(not(feature = "lancedb"))]
         Err(eyre::eyre!(
             "LanceDbIndex requires the 'lancedb' Cargo feature; \
-             use InMemoryIndex in tests"
+             rebuild with `--features lancedb` or use InMemoryIndex in tests"
         ))
     }
 }
 
+// ---------------------------------------------------------------------------
+// Feature-gated helpers (only compiled with "lancedb")
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "lancedb")]
+mod lance_impl {
+    //! Internal helpers for the LanceDB implementation.
+    //!
+    //! Separated into a submodule to keep the `#[cfg]` gates contained.
+
+    use std::sync::Arc;
+    use arrow_array::{
+        Array, BooleanArray, Float32Array, RecordBatch, RecordBatchIterator,
+        RecordBatchReader, StringArray,
+    };
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::TryStreamExt as _;
+    use lancedb::query::{ExecutableQuery, QueryBase};
+
+    use super::{Edge, EmbeddingSpace, IndexNode, NodeTier};
+    use crate::embedding::EmbeddingSpace as Space;
+
+    // ---- Schema definitions ------------------------------------------------
+
+    pub fn nodes_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("id",                 DataType::Utf8, false),
+            Field::new("tier",               DataType::Utf8, false),
+            Field::new("has_primary",        DataType::Boolean, false),
+            // Vectors stored as JSON strings ("null" when pending).
+            Field::new("primary_vec",        DataType::Utf8, true),
+            Field::new("primary_model_id",   DataType::Utf8, false),
+            Field::new("secondary_vec",      DataType::Utf8, false),
+            Field::new("secondary_model_id", DataType::Utf8, false),
+        ]))
+    }
+
+    pub fn edges_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("from_id",        DataType::Utf8, false),
+            Field::new("to_id",          DataType::Utf8, false),
+            Field::new("similarity",     DataType::Float32, false),
+            Field::new("space",          DataType::Utf8, false),
+            Field::new("high_confidence",DataType::Boolean, false),
+        ]))
+    }
+
+    // ---- Connect / ensure table exists ------------------------------------
+
+    pub async fn connect(dir: &std::path::Path) -> eyre::Result<lancedb::Connection> {
+        lancedb::connect(dir.to_str().ok_or_else(|| eyre::eyre!("non-UTF8 path"))?)
+            .execute()
+            .await
+            .map_err(|e| eyre::eyre!("lancedb connect: {e}"))
+    }
+
+    /// Open or create the `nodes` table, returning a [`lancedb::Table`].
+    pub async fn open_or_create_nodes(
+        db: &lancedb::Connection,
+    ) -> eyre::Result<lancedb::Table> {
+        let names = db.table_names().execute().await
+            .map_err(|e| eyre::eyre!("list tables: {e}"))?;
+        if names.iter().any(|n| n == "nodes") {
+            db.open_table("nodes").execute().await
+                .map_err(|e| eyre::eyre!("open nodes: {e}"))
+        } else {
+            // Create an empty table with the correct schema.
+            let schema = nodes_schema();
+            let batch = empty_nodes_batch(&schema);
+            db.create_table("nodes", vec![batch])
+            .execute()
+            .await
+            .map_err(|e| eyre::eyre!("create nodes: {e}"))
+        }
+    }
+
+    /// Open or create the `edges` table, returning a [`lancedb::Table`].
+    pub async fn open_or_create_edges(
+        db: &lancedb::Connection,
+    ) -> eyre::Result<lancedb::Table> {
+        let names = db.table_names().execute().await
+            .map_err(|e| eyre::eyre!("list tables: {e}"))?;
+        if names.iter().any(|n| n == "edges") {
+            db.open_table("edges").execute().await
+                .map_err(|e| eyre::eyre!("open edges: {e}"))
+        } else {
+            let schema = edges_schema();
+            let batch = empty_edges_batch(&schema);
+            db.create_table("edges", vec![batch])
+            .execute()
+            .await
+            .map_err(|e| eyre::eyre!("create edges: {e}"))
+        }
+    }
+
+    // ---- RecordBatch constructors -----------------------------------------
+
+    fn empty_nodes_batch(schema: &Arc<Schema>) -> RecordBatch {
+        RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(StringArray::from(Vec::<&str>::new())) as Arc<dyn Array>,
+            Arc::new(StringArray::from(Vec::<&str>::new())) as Arc<dyn Array>,
+            Arc::new(BooleanArray::from(Vec::<bool>::new())) as Arc<dyn Array>,
+            Arc::new(StringArray::from(Vec::<Option<&str>>::new())) as Arc<dyn Array>,
+            Arc::new(StringArray::from(Vec::<&str>::new())) as Arc<dyn Array>,
+            Arc::new(StringArray::from(Vec::<&str>::new())) as Arc<dyn Array>,
+            Arc::new(StringArray::from(Vec::<&str>::new())) as Arc<dyn Array>,
+        ]).expect("empty nodes batch schema mismatch")
+    }
+
+    fn empty_edges_batch(schema: &Arc<Schema>) -> RecordBatch {
+        RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(StringArray::from(Vec::<&str>::new())) as Arc<dyn Array>,
+            Arc::new(StringArray::from(Vec::<&str>::new())) as Arc<dyn Array>,
+            Arc::new(Float32Array::from(Vec::<f32>::new())) as Arc<dyn Array>,
+            Arc::new(StringArray::from(Vec::<&str>::new())) as Arc<dyn Array>,
+            Arc::new(BooleanArray::from(Vec::<bool>::new())) as Arc<dyn Array>,
+        ]).expect("empty edges batch schema mismatch")
+    }
+
+    pub fn node_to_batch(node: &IndexNode, schema: &Arc<Schema>) -> RecordBatch {
+        let tier_str = match node.tier {
+            NodeTier::Atom => "atom",
+            NodeTier::Molecule => "molecule",
+        };
+        let primary_json = node.primary_vec.as_ref()
+            .map(|v| serde_json::to_string(v).unwrap());
+        let secondary_json = serde_json::to_string(&node.secondary_vec).unwrap();
+
+        RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(StringArray::from(vec![node.id.as_str()])) as Arc<dyn Array>,
+            Arc::new(StringArray::from(vec![tier_str])) as Arc<dyn Array>,
+            Arc::new(BooleanArray::from(vec![node.primary_vec.is_some()])) as Arc<dyn Array>,
+            Arc::new(StringArray::from(vec![primary_json.as_deref()])) as Arc<dyn Array>,
+            Arc::new(StringArray::from(vec![node.primary_model_id.as_str()])) as Arc<dyn Array>,
+            Arc::new(StringArray::from(vec![secondary_json.as_str()])) as Arc<dyn Array>,
+            Arc::new(StringArray::from(vec![node.secondary_model_id.as_str()])) as Arc<dyn Array>,
+        ]).expect("node batch schema mismatch")
+    }
+
+    pub fn edges_to_batch(edges: &[Edge], schema: &Arc<Schema>) -> RecordBatch {
+        let from_ids: Vec<&str> = edges.iter().map(|e| e.from_id.as_str()).collect();
+        let to_ids: Vec<&str>   = edges.iter().map(|e| e.to_id.as_str()).collect();
+        let sims: Vec<f32>      = edges.iter().map(|e| e.similarity).collect();
+        let spaces: Vec<&str>   = edges.iter().map(|e| space_to_str(e.space)).collect();
+        let hcs: Vec<bool>      = edges.iter().map(|e| e.high_confidence).collect();
+
+        RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(StringArray::from(from_ids)) as Arc<dyn Array>,
+            Arc::new(StringArray::from(to_ids)) as Arc<dyn Array>,
+            Arc::new(Float32Array::from(sims)) as Arc<dyn Array>,
+            Arc::new(StringArray::from(spaces)) as Arc<dyn Array>,
+            Arc::new(BooleanArray::from(hcs)) as Arc<dyn Array>,
+        ]).expect("edges batch schema mismatch")
+    }
+
+    // ---- Decode RecordBatch -> Rust types ---------------------------------
+
+    pub fn batch_to_nodes(batches: Vec<RecordBatch>) -> eyre::Result<Vec<IndexNode>> {
+        let mut nodes = Vec::new();
+        for batch in batches {
+            let row_count = batch.num_rows();
+            if row_count == 0 {
+                continue;
+            }
+            // Find columns by name to be resilient to column ordering.
+            let ids        = string_col(&batch, "id")?;
+            let tiers      = string_col(&batch, "tier")?;
+            let has_pris   = bool_col(&batch, "has_primary")?;
+            let pri_vecs   = string_col(&batch, "primary_vec")?;
+            let pri_mids   = string_col(&batch, "primary_model_id")?;
+            let sec_vecs   = string_col(&batch, "secondary_vec")?;
+            let sec_mids   = string_col(&batch, "secondary_model_id")?;
+
+            for i in 0..row_count {
+                let id           = ids.value(i).to_string();
+                let tier         = parse_tier(tiers.value(i));
+                let has_primary  = has_pris.value(i);
+                let primary_vec  = if has_primary && !pri_vecs.is_null(i) {
+                    let json = pri_vecs.value(i);
+                    Some(serde_json::from_str::<Vec<f32>>(json)
+                        .map_err(|e| eyre::eyre!("decode primary_vec for {id}: {e}"))?)
+                } else {
+                    None
+                };
+                let primary_model_id = pri_mids.value(i).to_string();
+                let secondary_vec = {
+                    let json = sec_vecs.value(i);
+                    serde_json::from_str::<Vec<f32>>(json)
+                        .map_err(|e| eyre::eyre!("decode secondary_vec for {id}: {e}"))?
+                };
+                let secondary_model_id = sec_mids.value(i).to_string();
+
+                nodes.push(IndexNode {
+                    id,
+                    tier,
+                    primary_vec,
+                    primary_model_id,
+                    secondary_vec,
+                    secondary_model_id,
+                });
+            }
+        }
+        Ok(nodes)
+    }
+
+    pub fn batch_to_edges(batches: Vec<RecordBatch>) -> eyre::Result<Vec<Edge>> {
+        let mut edges = Vec::new();
+        for batch in batches {
+            let row_count = batch.num_rows();
+            if row_count == 0 { continue; }
+            let from_ids  = string_col(&batch, "from_id")?;
+            let to_ids    = string_col(&batch, "to_id")?;
+            let sims      = f32_col(&batch, "similarity")?;
+            let spaces    = string_col(&batch, "space")?;
+            let hcs       = bool_col(&batch, "high_confidence")?;
+
+            for i in 0..row_count {
+                edges.push(Edge {
+                    from_id:        from_ids.value(i).to_string(),
+                    to_id:          to_ids.value(i).to_string(),
+                    similarity:     sims.value(i),
+                    space:          parse_space(spaces.value(i)),
+                    high_confidence: hcs.value(i),
+                });
+            }
+        }
+        Ok(edges)
+    }
+
+    // ---- Column access helpers --------------------------------------------
+
+    fn string_col<'a>(batch: &'a RecordBatch, name: &str) -> eyre::Result<&'a StringArray> {
+        let idx = batch.schema().index_of(name)
+            .map_err(|_| eyre::eyre!("column '{name}' not found"))?;
+        batch.column(idx)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| eyre::eyre!("column '{name}' is not Utf8"))
+    }
+
+    fn bool_col<'a>(batch: &'a RecordBatch, name: &str) -> eyre::Result<&'a BooleanArray> {
+        let idx = batch.schema().index_of(name)
+            .map_err(|_| eyre::eyre!("column '{name}' not found"))?;
+        batch.column(idx)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| eyre::eyre!("column '{name}' is not Boolean"))
+    }
+
+    fn f32_col<'a>(batch: &'a RecordBatch, name: &str) -> eyre::Result<&'a Float32Array> {
+        let idx = batch.schema().index_of(name)
+            .map_err(|_| eyre::eyre!("column '{name}' not found"))?;
+        batch.column(idx)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .ok_or_else(|| eyre::eyre!("column '{name}' is not Float32"))
+    }
+
+    // ---- Enum helpers -----------------------------------------------------
+
+    pub fn space_to_str(space: EmbeddingSpace) -> &'static str {
+        match space {
+            Space::Primary   => "primary",
+            Space::Secondary => "secondary",
+        }
+    }
+
+    fn parse_space(s: &str) -> EmbeddingSpace {
+        match s {
+            "primary" => Space::Primary,
+            _         => Space::Secondary,
+        }
+    }
+
+    fn parse_tier(s: &str) -> NodeTier {
+        match s {
+            "atom" => NodeTier::Atom,
+            _      => NodeTier::Molecule,
+        }
+    }
+
+    // ---- Query helpers ----------------------------------------------------
+
+    /// Full-scan a table and collect all RecordBatches.
+    pub async fn scan_all(tbl: &lancedb::Table) -> eyre::Result<Vec<RecordBatch>> {
+        let stream = tbl.query().execute().await
+            .map_err(|e| eyre::eyre!("table scan: {e}"))?;
+        stream.try_collect::<Vec<_>>().await
+            .map_err(|e| eyre::eyre!("collecting scan: {e}"))
+    }
+
+    /// Scan only nodes whose `has_primary` column is false.
+    pub async fn scan_pending(tbl: &lancedb::Table) -> eyre::Result<Vec<RecordBatch>> {
+        let stream = tbl
+            .query()
+            .only_if("has_primary = false")
+            .execute()
+            .await
+            .map_err(|e| eyre::eyre!("pending scan: {e}"))?;
+        stream.try_collect::<Vec<_>>().await
+            .map_err(|e| eyre::eyre!("collecting pending scan: {e}"))
+    }
+
+    /// Scan edges for a specific from_id and space.
+    pub async fn scan_edges_from(
+        tbl: &lancedb::Table,
+        from_id: &str,
+        space: EmbeddingSpace,
+    ) -> eyre::Result<Vec<RecordBatch>> {
+        // Escape single quotes in from_id.
+        let safe_id    = from_id.replace('\'', "\\'");
+        let space_str  = space_to_str(space);
+        let filter     = format!("from_id = '{safe_id}' AND space = '{space_str}'");
+        let stream = tbl
+            .query()
+            .only_if(filter)
+            .execute()
+            .await
+            .map_err(|e| eyre::eyre!("edges_from scan: {e}"))?;
+        stream.try_collect::<Vec<_>>().await
+            .map_err(|e| eyre::eyre!("collecting edges_from: {e}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IndexStore impl for LanceDbIndex
+// ---------------------------------------------------------------------------
+
 impl IndexStore for LanceDbIndex {
     fn upsert_node<'a>(
         &'a self,
-        _node: IndexNode,
+        node: IndexNode,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             #[cfg(feature = "lancedb")]
-            { todo!("lancedb upsert_node not yet implemented") }
+            {
+                use lance_impl::*;
+                use arrow_array::{RecordBatchIterator, RecordBatchReader};
+                let db     = connect(&self.dir).await?;
+                let tbl    = open_or_create_nodes(&db).await?;
+                let schema = nodes_schema();
+                let batch  = node_to_batch(&node, &schema);
+                let reader: Box<dyn RecordBatchReader + Send> =
+                    Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+                let mut mi = tbl.merge_insert(&["id"]);
+                mi.when_matched_update_all(None)
+                  .when_not_matched_insert_all();
+                mi.execute(reader).await
+                    .map_err(|e| eyre::eyre!("upsert_node merge_insert: {e}"))?;
+                Ok(())
+            }
             #[cfg(not(feature = "lancedb"))]
-            Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            {
+                let _ = node;
+                Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            }
         })
     }
 
     fn get_node<'a>(
         &'a self,
-        _id: &'a str,
+        id: &'a str,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Option<IndexNode>>> + Send + 'a>> {
         Box::pin(async move {
             #[cfg(feature = "lancedb")]
-            { todo!("lancedb get_node not yet implemented") }
+            {
+                use lance_impl::*;
+                use lancedb::query::{ExecutableQuery, QueryBase};
+                use futures::TryStreamExt as _;
+
+                let db  = connect(&self.dir).await?;
+                let tbl = open_or_create_nodes(&db).await?;
+                let safe_id = id.replace('\'', "\\'");
+                let stream = tbl
+                    .query()
+                    .only_if(format!("id = '{safe_id}'"))
+                    .execute()
+                    .await
+                    .map_err(|e| eyre::eyre!("get_node query: {e}"))?;
+                let batches: Vec<_> = stream.try_collect().await
+                    .map_err(|e| eyre::eyre!("get_node collect: {e}"))?;
+                let mut nodes = batch_to_nodes(batches)?;
+                Ok(nodes.pop())
+            }
             #[cfg(not(feature = "lancedb"))]
-            Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            {
+                let _ = id;
+                Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            }
         })
     }
 
@@ -475,7 +876,14 @@ impl IndexStore for LanceDbIndex {
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<String>>> + Send + 'a>> {
         Box::pin(async move {
             #[cfg(feature = "lancedb")]
-            { todo!("lancedb list_pending_primary not yet implemented") }
+            {
+                use lance_impl::*;
+                let db  = connect(&self.dir).await?;
+                let tbl = open_or_create_nodes(&db).await?;
+                let batches = scan_pending(&tbl).await?;
+                let nodes   = batch_to_nodes(batches)?;
+                Ok(nodes.into_iter().map(|n| n.id).collect())
+            }
             #[cfg(not(feature = "lancedb"))]
             Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
         })
@@ -483,41 +891,97 @@ impl IndexStore for LanceDbIndex {
 
     fn upsert_edges<'a>(
         &'a self,
-        _edges: Vec<Edge>,
+        edges: Vec<Edge>,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             #[cfg(feature = "lancedb")]
-            { todo!("lancedb upsert_edges not yet implemented") }
+            {
+                use lance_impl::*;
+                use arrow_array::{RecordBatchIterator, RecordBatchReader};
+                if edges.is_empty() {
+                    return Ok(());
+                }
+                let db     = connect(&self.dir).await?;
+                let tbl    = open_or_create_edges(&db).await?;
+                let schema = edges_schema();
+                let batch  = edges_to_batch(&edges, &schema);
+                let reader: Box<dyn RecordBatchReader + Send> =
+                    Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+                // Upsert on (from_id, to_id, space) composite key.
+                let mut mi = tbl.merge_insert(&["from_id", "to_id", "space"]);
+                mi.when_matched_update_all(None)
+                  .when_not_matched_insert_all();
+                mi.execute(reader).await
+                    .map_err(|e| eyre::eyre!("upsert_edges merge_insert: {e}"))?;
+                Ok(())
+            }
             #[cfg(not(feature = "lancedb"))]
-            Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            {
+                let _ = edges;
+                Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            }
         })
     }
 
     fn edges_from<'a>(
         &'a self,
-        _node_id: &'a str,
-        _space: EmbeddingSpace,
+        node_id: &'a str,
+        space: EmbeddingSpace,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<Edge>>> + Send + 'a>> {
         Box::pin(async move {
             #[cfg(feature = "lancedb")]
-            { todo!("lancedb edges_from not yet implemented") }
+            {
+                use lance_impl::*;
+                let db      = connect(&self.dir).await?;
+                let tbl     = open_or_create_edges(&db).await?;
+                let batches = scan_edges_from(&tbl, node_id, space).await?;
+                batch_to_edges(batches)
+            }
             #[cfg(not(feature = "lancedb"))]
-            Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            {
+                let _ = (node_id, space);
+                Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            }
         })
     }
 
     fn knn<'a>(
         &'a self,
-        _query: &'a [f32],
-        _space: EmbeddingSpace,
-        _k: usize,
-        _exclude_id: &'a str,
+        query: &'a [f32],
+        space: EmbeddingSpace,
+        k: usize,
+        exclude_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<(String, f32)>>> + Send + 'a>> {
         Box::pin(async move {
             #[cfg(feature = "lancedb")]
-            { todo!("lancedb knn not yet implemented") }
+            {
+                use lance_impl::*;
+                let db      = connect(&self.dir).await?;
+                let tbl     = open_or_create_nodes(&db).await?;
+                let batches = scan_all(&tbl).await?;
+                let nodes   = batch_to_nodes(batches)?;
+
+                // Brute-force cosine — correct at personal scale (<10k nodes).
+                let mut scored: Vec<(String, f32)> = nodes
+                    .iter()
+                    .filter(|n| n.id != exclude_id)
+                    .filter_map(|n| {
+                        n.vec_for_space(space).map(|v| {
+                            (n.id.clone(), cosine_similarity(query, v))
+                        })
+                    })
+                    .collect();
+                scored.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                scored.truncate(k);
+                Ok(scored)
+            }
             #[cfg(not(feature = "lancedb"))]
-            Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            {
+                let _ = (query, space, k, exclude_id);
+                Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            }
         })
     }
 
@@ -526,7 +990,13 @@ impl IndexStore for LanceDbIndex {
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<IndexNode>>> + Send + 'a>> {
         Box::pin(async move {
             #[cfg(feature = "lancedb")]
-            { todo!("lancedb list_all_nodes not yet implemented") }
+            {
+                use lance_impl::*;
+                let db      = connect(&self.dir).await?;
+                let tbl     = open_or_create_nodes(&db).await?;
+                let batches = scan_all(&tbl).await?;
+                batch_to_nodes(batches)
+            }
             #[cfg(not(feature = "lancedb"))]
             Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
         })
@@ -537,10 +1007,221 @@ impl IndexStore for LanceDbIndex {
     ) -> Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             #[cfg(feature = "lancedb")]
-            { todo!("lancedb clear_all_edges not yet implemented") }
+            {
+                use lance_impl::*;
+                let db  = connect(&self.dir).await?;
+                let tbl = open_or_create_edges(&db).await?;
+                // Delete all rows unconditionally.
+                tbl.delete("true").await
+                    .map_err(|e| eyre::eyre!("clear_all_edges delete: {e}"))?;
+                Ok(())
+            }
             #[cfg(not(feature = "lancedb"))]
             Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature-gated integration tests for LanceDbIndex
+// ---------------------------------------------------------------------------
+
+#[cfg(all(test, feature = "lancedb"))]
+mod lancedb_tests {
+    use super::*;
+    use crate::embedding::EmbeddingSpace;
+
+    fn make_node(id: &str, tier: NodeTier, primary: Option<Vec<f32>>, secondary: Vec<f32>) -> IndexNode {
+        IndexNode {
+            id: id.to_string(),
+            tier,
+            primary_vec: primary,
+            primary_model_id: "test-primary".into(),
+            secondary_vec: secondary,
+            secondary_model_id: "test-secondary".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn lancedb_upsert_and_get_node_roundtrip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = LanceDbIndex::open(dir.path()).unwrap();
+
+        let node = make_node(
+            "atom:01TEST0000000000000000000",
+            NodeTier::Atom,
+            Some(vec![1.0f32, 0.0, 0.0, 0.0]),
+            vec![0.0f32, 1.0, 0.0, 0.0],
+        );
+        idx.upsert_node(node.clone()).await.unwrap();
+
+        let got = idx.get_node("atom:01TEST0000000000000000000").await.unwrap();
+        let got = got.expect("node must exist after upsert");
+        assert_eq!(got.id, "atom:01TEST0000000000000000000");
+        assert_eq!(got.tier, NodeTier::Atom);
+        assert!(got.primary_vec.is_some());
+        let pv = got.primary_vec.unwrap();
+        assert!((pv[0] - 1.0).abs() < 1e-6);
+        assert_eq!(got.secondary_vec, vec![0.0f32, 1.0, 0.0, 0.0]);
+    }
+
+    #[tokio::test]
+    async fn lancedb_upsert_overwrites_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = LanceDbIndex::open(dir.path()).unwrap();
+
+        let id = "atom:01OVER0000000000000000000";
+        let n1 = make_node(id, NodeTier::Atom, None, vec![0.5f32, 0.5]);
+        let n2 = make_node(id, NodeTier::Atom, Some(vec![1.0f32, 0.0]), vec![0.5f32, 0.5]);
+
+        idx.upsert_node(n1).await.unwrap();
+        idx.upsert_node(n2).await.unwrap();
+
+        let got = idx.get_node(id).await.unwrap().unwrap();
+        assert!(got.primary_vec.is_some(), "second upsert must overwrite");
+    }
+
+    #[tokio::test]
+    async fn lancedb_get_missing_returns_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = LanceDbIndex::open(dir.path()).unwrap();
+        let got = idx.get_node("atom:nonexistent").await.unwrap();
+        assert!(got.is_none());
+    }
+
+    #[tokio::test]
+    async fn lancedb_list_pending_primary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = LanceDbIndex::open(dir.path()).unwrap();
+
+        let with_primary = make_node("atom:01A00000000000000000000000", NodeTier::Atom, Some(vec![1.0f32]), vec![0.0f32]);
+        let without      = make_node("atom:01B00000000000000000000000", NodeTier::Atom, None, vec![0.0f32]);
+        idx.upsert_node(with_primary).await.unwrap();
+        idx.upsert_node(without).await.unwrap();
+
+        let pending = idx.list_pending_primary().await.unwrap();
+        assert!(pending.contains(&"atom:01B00000000000000000000000".to_string()), "node without primary must appear");
+        assert!(!pending.contains(&"atom:01A00000000000000000000000".to_string()), "node with primary must NOT appear");
+    }
+
+    #[tokio::test]
+    async fn lancedb_knn_ordering() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = LanceDbIndex::open(dir.path()).unwrap();
+
+        // close: cosine ~1.0, far: cosine ~0.0.
+        let close = make_node("atom:01CLOSE000000000000000000", NodeTier::Atom, Some(vec![0.99f32, 0.14]), vec![0.0f32, 1.0]);
+        let far   = make_node("atom:01FAR0000000000000000000", NodeTier::Atom, Some(vec![0.0f32, 1.0]), vec![1.0f32, 0.0]);
+        idx.upsert_node(close).await.unwrap();
+        idx.upsert_node(far).await.unwrap();
+
+        let results = idx.knn(&[1.0f32, 0.0], EmbeddingSpace::Primary, 2, "query").await.unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, "atom:01CLOSE000000000000000000", "closer node must rank first");
+    }
+
+    #[tokio::test]
+    async fn lancedb_knn_excludes_self_and_pending() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = LanceDbIndex::open(dir.path()).unwrap();
+
+        let self_node = make_node("atom:01SELF0000000000000000000", NodeTier::Atom, Some(vec![1.0f32, 0.0]), vec![0.0f32, 1.0]);
+        let pending   = make_node("atom:01PEND0000000000000000000", NodeTier::Atom, None, vec![1.0f32, 0.0]);
+        idx.upsert_node(self_node).await.unwrap();
+        idx.upsert_node(pending).await.unwrap();
+
+        let results = idx.knn(&[1.0f32, 0.0], EmbeddingSpace::Primary, 5, "atom:01SELF0000000000000000000").await.unwrap();
+        assert!(results.iter().all(|(id, _)| id != "atom:01SELF0000000000000000000"), "knn must exclude self");
+        assert!(results.iter().all(|(id, _)| id != "atom:01PEND0000000000000000000"), "pending-primary node must be excluded from primary knn");
+    }
+
+    #[tokio::test]
+    async fn lancedb_edges_roundtrip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = LanceDbIndex::open(dir.path()).unwrap();
+
+        let edge = Edge {
+            from_id: "atom:01FROM000000000000000000".to_string(),
+            to_id:   "atom:01TO0000000000000000000".to_string(),
+            similarity: 0.87,
+            space: EmbeddingSpace::Secondary,
+            high_confidence: false,
+        };
+        idx.upsert_edges(vec![edge]).await.unwrap();
+
+        let edges = idx.edges_from("atom:01FROM000000000000000000", EmbeddingSpace::Secondary).await.unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].to_id, "atom:01TO0000000000000000000");
+        assert!((edges[0].similarity - 0.87).abs() < 1e-5);
+        assert_eq!(edges[0].space, EmbeddingSpace::Secondary);
+    }
+
+    #[tokio::test]
+    async fn lancedb_edges_upsert_replaces() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = LanceDbIndex::open(dir.path()).unwrap();
+
+        let e1 = Edge { from_id: "a".into(), to_id: "b".into(), similarity: 0.7, space: EmbeddingSpace::Primary, high_confidence: false };
+        let e2 = Edge { from_id: "a".into(), to_id: "b".into(), similarity: 0.9, space: EmbeddingSpace::Primary, high_confidence: true };
+        idx.upsert_edges(vec![e1]).await.unwrap();
+        idx.upsert_edges(vec![e2]).await.unwrap();
+
+        let edges = idx.edges_from("a", EmbeddingSpace::Primary).await.unwrap();
+        assert_eq!(edges.len(), 1, "upsert must not duplicate");
+        assert!((edges[0].similarity - 0.9).abs() < 1e-5);
+        assert!(edges[0].high_confidence);
+    }
+
+    #[tokio::test]
+    async fn lancedb_clear_all_edges() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = LanceDbIndex::open(dir.path()).unwrap();
+
+        let ep = Edge { from_id: "x".into(), to_id: "y".into(), similarity: 0.8, space: EmbeddingSpace::Primary, high_confidence: false };
+        let es = Edge { from_id: "x".into(), to_id: "z".into(), similarity: 0.7, space: EmbeddingSpace::Secondary, high_confidence: false };
+        idx.upsert_edges(vec![ep, es]).await.unwrap();
+        idx.clear_all_edges().await.unwrap();
+
+        let primary_edges   = idx.edges_from("x", EmbeddingSpace::Primary).await.unwrap();
+        let secondary_edges = idx.edges_from("x", EmbeddingSpace::Secondary).await.unwrap();
+        assert!(primary_edges.is_empty(), "clear_all_edges must remove primary edges");
+        assert!(secondary_edges.is_empty(), "clear_all_edges must remove secondary edges");
+    }
+
+    #[tokio::test]
+    async fn lancedb_list_all_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = LanceDbIndex::open(dir.path()).unwrap();
+
+        let a = make_node("atom:01AA0000000000000000000000", NodeTier::Atom, None, vec![0.0f32; 4]);
+        let b = make_node("molecule:01BB000000000000000000000", NodeTier::Molecule, Some(vec![1.0f32; 4]), vec![0.5f32; 4]);
+        idx.upsert_node(a).await.unwrap();
+        idx.upsert_node(b).await.unwrap();
+
+        let all = idx.list_all_nodes().await.unwrap();
+        assert_eq!(all.len(), 2);
+        let ids: Vec<&str> = all.iter().map(|n| n.id.as_str()).collect();
+        assert!(ids.contains(&"atom:01AA0000000000000000000000"));
+        assert!(ids.contains(&"molecule:01BB000000000000000000000"));
+    }
+
+    #[tokio::test]
+    async fn lancedb_secondary_space_knn() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = LanceDbIndex::open(dir.path()).unwrap();
+
+        // Only secondary space: no primary.
+        let node = make_node("atom:01SEC0000000000000000000", NodeTier::Atom, None, vec![1.0f32, 0.0]);
+        idx.upsert_node(node).await.unwrap();
+
+        // Primary knn finds nothing (no primary vec).
+        let primary = idx.knn(&[1.0f32, 0.0], EmbeddingSpace::Primary, 5, "q").await.unwrap();
+        assert!(primary.is_empty(), "pending node invisible in primary space");
+
+        // Secondary knn finds it.
+        let secondary = idx.knn(&[1.0f32, 0.0], EmbeddingSpace::Secondary, 5, "q").await.unwrap();
+        assert_eq!(secondary.len(), 1);
+        assert_eq!(secondary[0].0, "atom:01SEC0000000000000000000");
     }
 }
 
@@ -1941,5 +2622,20 @@ mod index_tests {
         ).await.unwrap();
 
         assert_eq!(atoms, 1, "only the valid atom should be indexed; sentinel skipped");
+    }
+
+    // ---- LanceDbIndex: no-feature error path (always runs in default build) --
+
+    #[test]
+    #[cfg(not(feature = "lancedb"))]
+    fn lancedb_open_errors_without_feature() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let result = LanceDbIndex::open(dir.path());
+        assert!(result.is_err(), "LanceDbIndex::open must fail when the 'lancedb' feature is disabled");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("lancedb"),
+            "error message must mention the 'lancedb' feature, got: {msg}"
+        );
     }
 }

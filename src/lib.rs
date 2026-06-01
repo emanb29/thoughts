@@ -1213,9 +1213,8 @@ mod atom_tests {
 
     #[test]
     fn atom_md_roundtrip() {
-        let base = std::env::temp_dir().join(format!("atom_roundtrip_{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        let atoms = base.as_path();
+        let _tmp = tempfile::TempDir::new().unwrap();
+        let atoms = _tmp.path();
         let original = sample_atom();
 
         write_atom(atoms, &original).expect("write_atom");
@@ -1241,9 +1240,8 @@ mod atom_tests {
 
     #[test]
     fn atom_text_is_in_body_not_frontmatter() {
-        let base = std::env::temp_dir().join(format!("atom_body_{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        let atoms = base.as_path();
+        let _tmp = tempfile::TempDir::new().unwrap();
+        let atoms = _tmp.path();
         let atom = sample_atom();
         write_atom(atoms, &atom).expect("write_atom");
 
@@ -1266,9 +1264,8 @@ mod atom_tests {
 
     #[test]
     fn atom_optional_fields_omitted_when_none() {
-        let base = std::env::temp_dir().join(format!("atom_optional_{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        let atoms = base.as_path();
+        let _tmp = tempfile::TempDir::new().unwrap();
+        let atoms = _tmp.path();
         let mut atom = sample_atom();
         atom.source_blob_sha = None;
         atom.embedding_model = None;
@@ -1288,9 +1285,8 @@ mod atom_tests {
 
     #[test]
     fn atom_with_embedding_model_roundtrips() {
-        let base = std::env::temp_dir().join(format!("atom_embed_{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        let atoms = base.as_path();
+        let _tmp = tempfile::TempDir::new().unwrap();
+        let atoms = _tmp.path();
         let mut atom = sample_atom();
         atom.embedding_model = Some("gemini-embedding-2".into());
         write_atom(atoms, &atom).expect("write_atom");

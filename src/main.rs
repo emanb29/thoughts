@@ -457,7 +457,52 @@ fn auth_all() -> Result<()> {
         }
     }
 
+    // --- claude CLI -------------------------------------------------------
+    // The claude CLI is used by ClaudeCliExtractor for Tier-1 atom extraction.
+    // We can't run a real extraction as an auth check (cost + latency), so we
+    // treat presence on PATH as sufficient. Auth is managed interactively by
+    // the user via `claude login`; we just guide them to that command if it's
+    // missing or if they want to re-auth.
+    if claude_cli_on_path() {
+        println!("✓ claude: CLI present; if you need to re-auth run `claude login` separately");
+        skipped += 1;
+    } else {
+        println!("✗ claude: not found on PATH");
+        println!("    Atom extraction requires the Claude CLI. Install it:");
+        for line in thoughts::doctor::install_suggestions("claude", thoughts::doctor::detect_os()) {
+            println!("    {line}");
+        }
+        println!("    Without `claude`, molecules park at `triaged` (opt out: THOUGHTS_ENRICH=0).");
+        failed.push("claude");
+    }
     println!();
+
+    // --- Gemini API key ---------------------------------------------------
+    // The Gemini key (GEMINI_API_KEY or GOOGLE_API_KEY) drives primary
+    // gemini-embedding-2 vectors. It is optional: the local fastembed secondary
+    // is always computed and used as a fallback. We just print guidance here;
+    // there's no interactive browser flow to launch for an API key.
+    if thoughts::doctor::gemini_key_present() {
+        let which = std::env::var("GEMINI_API_KEY")
+            .ok()
+            .map(|_| "GEMINI_API_KEY")
+            .or_else(|| std::env::var("GOOGLE_API_KEY").ok().map(|_| "GOOGLE_API_KEY"))
+            .unwrap_or("key");
+        println!("✓ gemini-key: {which} is set, skipping");
+        skipped += 1;
+    } else {
+        println!("✗ gemini-key: neither GEMINI_API_KEY nor GOOGLE_API_KEY is set");
+        println!("    Primary Gemini embeddings will be skipped; local fastembed fallback is used.");
+        println!("    To enable: create a free key at https://aistudio.google.com/app/apikey");
+        println!("    Then add to your shell profile:");
+        println!("      export GEMINI_API_KEY=<your-key>");
+        println!("    Gemini vectors are backfilled automatically once the key is present.");
+        println!("    Opt out of enrichment entirely: THOUGHTS_ENRICH=0");
+        // This is advisory, not a hard failure — mark as skipped.
+        skipped += 1;
+    }
+    println!();
+
     println!(
         "Done. {ran} flow{} ran, {skipped} skipped (already authed){}.",
         if ran == 1 { "" } else { "s" },
@@ -476,6 +521,17 @@ fn auth_all() -> Result<()> {
 fn gh_already_authed() -> bool {
     std::process::Command::new("gh")
         .args(["auth", "status"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Returns `true` when the `claude` CLI binary can be found on PATH.
+/// Presence is sufficient to consider the auth flow "satisfied" for
+/// `t auth-all`; interactive re-auth is `claude login` and is orthogonal.
+fn claude_cli_on_path() -> bool {
+    std::process::Command::new("claude")
+        .arg("--version")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
