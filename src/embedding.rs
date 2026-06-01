@@ -9,8 +9,18 @@
 //                      Best quality; computed when reachable. When Gemini is
 //                      unreachable a node is marked gemini-pending; the vector
 //                      is backfilled on a later pass.
-//   - SECONDARY space: A local model (fastembed/BGE in production; FakeEmbedder
-//                      in tests). ALWAYS computed — free, offline, never fails.
+//   - SECONDARY space: A local TEXT-ONLY model (fastembed/BGE in production;
+//                      FakeEmbedder in tests). Always computed for text atoms —
+//                      free, offline, never fails. It is a FALLBACK, not a full
+//                      mirror of the primary.
+//
+// MODALITY ASYMMETRY (locked design): the primary (Gemini, multimodal) is the
+// ONLY full unified space; the secondary is text-only. We embed text atoms, so
+// the secondary covers the whole corpus today. When Gemini is unreachable (or a
+// node isn't yet backfilled), search DEGRADES TO TEXT-ONLY via the secondary —
+// complete for text, with no multimodal recall offline. If raw non-text media is
+// ever embedded, it is PRIMARY-ONLY and additive: text atoms still guarantee the
+// secondary (offline) path; a raw-media-only node simply has no secondary vector.
 //
 // HARD INVARIANT (enforced by types and documented here):
 //   Vectors from different model_ids MUST NEVER be compared. Each space is
