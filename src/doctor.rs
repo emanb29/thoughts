@@ -508,7 +508,7 @@ pub fn startup_summary(prereqs: &[Prereq]) -> String {
 /// prefer `wslview` (provided by wslu) and fall back to `cmd.exe /c start`
 /// for environments without it.
 pub fn open_url(url: &str) -> bool {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     let attempts: Vec<(&str, Vec<&str>)> = match detect_browser_platform() {
         BrowserPlatform::Macos => vec![("open", vec![url])],
         BrowserPlatform::Windows => vec![("cmd", vec!["/c", "start", "", url])],
@@ -520,7 +520,18 @@ pub fn open_url(url: &str) -> bool {
         BrowserPlatform::Unknown => vec![],
     };
     for (program, args) in attempts {
-        match Command::new(program).args(&args).spawn() {
+        // Detach the opener's stdio. On WSL, spawning cmd.exe/wslview with
+        // inherited handles makes the interop call block until the Windows
+        // side finishes launching the browser (tab appears "after a long
+        // wait") and ties up the controlling terminal, wedging the next
+        // stdin read. Null stdio makes the launch truly fire-and-forget.
+        match Command::new(program)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
             Ok(_) => return true,
             Err(_) => continue,
         }
