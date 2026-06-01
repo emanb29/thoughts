@@ -38,3 +38,13 @@ futures = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+
+# Keep our own crate fully debuggable, but strip the heavy dependency
+# debuginfo (lance/arrow/datafusion/ONNX) that bloats debug binaries to
+# ~1GB+. `line-tables-only` retains file:line for panic backtraces; only
+# debugger variable-inspection into deps is lost (which we never do).
+[profile.dev]
+debug = true
+
+[profile.dev.package."*"]
+debug = "line-tables-only"
