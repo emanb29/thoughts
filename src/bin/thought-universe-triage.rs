@@ -396,7 +396,7 @@ async fn run_once(ctx: &Ctx) -> Result<()> {
 
             let outcome = match phase {
                 "fetch" => process(ctx, &parsed.meta, &blobs).await,
-                "atomize" => atomize_molecule(ctx, &parsed.meta, &blobs, &atoms).await,
+                "atomize" => atomize_molecule(ctx, &parsed.meta, &parsed.body, &blobs, &atoms).await,
                 "link" => do_link_molecule(ctx, &parsed.meta, &parsed.body, &atoms).await,
                 _ => unreachable!(),
             };
@@ -489,7 +489,7 @@ async fn tick(ctx: &Ctx) -> Result<()> {
                     continue;
                 }
                 let outcome =
-                    atomize_molecule(ctx, &parsed.meta, &blobs, &atoms).await;
+                    atomize_molecule(ctx, &parsed.meta, &parsed.body, &blobs, &atoms).await;
                 apply(&path, parsed.meta, parsed.body, outcome, ctx.max_attempts)?;
                 acted += 1;
             }
@@ -716,6 +716,7 @@ async fn process(ctx: &Ctx, meta: &Molecule, blobs: &Path) -> Outcome {
 async fn atomize_molecule(
     ctx: &Ctx,
     meta: &Molecule,
+    body: &str,
     blobs: &Path,
     atoms_dir: &Path,
 ) -> Outcome {
@@ -754,7 +755,7 @@ async fn atomize_molecule(
     };
 
     // Run the extractor.
-    let drafts = match ctx.extractor.extract(meta, extraction.as_ref()).await {
+    let drafts = match ctx.extractor.extract(meta, body, extraction.as_ref()).await {
         Ok(d) => d,
         Err(e) => {
             return Outcome::Unavailable {
@@ -3246,7 +3247,7 @@ mod triage_logic_tests {
         let (path, mol) = triaged_mol_in(dir);
         let ctx = test_ctx(thoughts::extraction::FakeExtractor);
 
-        let outcome = atomize_molecule(&ctx, &mol, &blobs, &atoms).await;
+        let outcome = atomize_molecule(&ctx, &mol, "body text. second sentence.", &blobs, &atoms).await;
 
         // The outcome must be Atomized.
         let atom_count = match outcome {
@@ -3303,6 +3304,7 @@ mod triage_logic_tests {
             fn extract<'a>(
                 &'a self,
                 _molecule: &'a Molecule,
+                _body: &'a str,
                 _extraction: Option<&'a Extraction>,
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = eyre::Result<Vec<thoughts::extraction::AtomDraft>>> + Send + 'a>> {
                 Box::pin(async { eyre::bail!("simulated extractor failure") })
@@ -3318,7 +3320,7 @@ mod triage_logic_tests {
         let (path, mol) = triaged_mol_in(dir);
         let ctx = test_ctx(FailExtractor);
 
-        let outcome = atomize_molecule(&ctx, &mol, &blobs, &atoms).await;
+        let outcome = atomize_molecule(&ctx, &mol, "body text. second sentence.", &blobs, &atoms).await;
         assert!(
             matches!(outcome, Outcome::Unavailable { .. }),
             "expected Unavailable, got {outcome:?}"
@@ -3340,6 +3342,7 @@ mod triage_logic_tests {
             fn extract<'a>(
                 &'a self,
                 _molecule: &'a Molecule,
+                _body: &'a str,
                 _extraction: Option<&'a Extraction>,
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = eyre::Result<Vec<thoughts::extraction::AtomDraft>>> + Send + 'a>> {
                 Box::pin(async { eyre::bail!("still failing") })
@@ -3358,7 +3361,7 @@ mod triage_logic_tests {
         thoughts::write_molecule(&path, &mol, "body").unwrap();
 
         let ctx = test_ctx(FailExtractor);
-        let outcome = atomize_molecule(&ctx, &mol, &blobs, &atoms).await;
+        let outcome = atomize_molecule(&ctx, &mol, "body", &blobs, &atoms).await;
         apply(&path, mol, "body".into(), outcome, 8).unwrap();
 
         let reloaded = parse_molecule(&path).unwrap().meta;
@@ -3385,7 +3388,7 @@ mod triage_logic_tests {
         std::fs::write(atoms.join(format!("{}.done", m.id)), "deadbeef1234").unwrap();
 
         let ctx = test_ctx(thoughts::extraction::FakeExtractor);
-        let outcome = atomize_molecule(&ctx, &m, &blobs, &atoms).await;
+        let outcome = atomize_molecule(&ctx, &m, "body", &blobs, &atoms).await;
 
         // Must be Atomized (skip path) without writing new atom files.
         assert!(
@@ -3419,7 +3422,7 @@ mod triage_logic_tests {
         std::fs::write(atoms.join(format!("{}.done", m.id)), "oldblobsha").unwrap();
 
         let ctx = test_ctx(thoughts::extraction::FakeExtractor);
-        let outcome = atomize_molecule(&ctx, &m, &blobs, &atoms).await;
+        let outcome = atomize_molecule(&ctx, &m, "old content. new content.", &blobs, &atoms).await;
 
         // Must run the extractor (new blob) -> Atomized with atoms written.
         let atom_count = match outcome {
@@ -3427,6 +3430,89 @@ mod triage_logic_tests {
             other => panic!("expected Atomized, got {other:?}"),
         };
         assert!(atom_count >= 1, "extractor should have run for new blob");
+    }
+
+    #[tokio::test]
+    async fn empty_body_and_no_extraction_yields_zero_atoms() {
+        // BUG 1 regression: a molecule with source="manual" and an empty body
+        // must produce ZERO atoms, not atoms derived from "manual" (the source label).
+        let _dir = tmp_dir();
+        let dir = _dir.path();
+        let atoms = dir.join("atoms");
+        let blobs = dir.join("blobs");
+
+        let mut m = raw_mol("manual", None);
+        m.state = STATE_TRIAGED.into();
+        let path = dir.join(format!("{}.md", m.id));
+        // Write with empty body.
+        thoughts::write_molecule(&path, &m, "").unwrap();
+
+        let ctx = test_ctx(thoughts::extraction::FakeExtractor);
+        // Pass the empty body explicitly (as the caller would after parsing).
+        let outcome = atomize_molecule(&ctx, &m, "", &blobs, &atoms).await;
+
+        let atom_count = match outcome {
+            Outcome::Atomized { atom_count } => atom_count,
+            other => panic!("expected Atomized, got {other:?}"),
+        };
+        assert_eq!(atom_count, 0, "empty body + no extraction must yield zero atoms");
+
+        // No atom .md files should have been written.
+        let md_count = std::fs::read_dir(&atoms)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(md_count, 0, "no atom files must be written for empty body");
+    }
+
+    #[tokio::test]
+    async fn real_body_extracts_atoms_from_body_text() {
+        // BUG 1 regression: a molecule with a real body must extract atoms from
+        // that body, not from source/origin metadata.
+        let _dir = tmp_dir();
+        let dir = _dir.path();
+        let atoms = dir.join("atoms");
+        let blobs = dir.join("blobs");
+
+        let mut m = raw_mol("manual", None);
+        m.state = STATE_TRIAGED.into();
+        let body = "I think async Rust is underrated. The borrow checker eliminates data races.";
+        let path = dir.join(format!("{}.md", m.id));
+        thoughts::write_molecule(&path, &m, body).unwrap();
+
+        let ctx = test_ctx(thoughts::extraction::FakeExtractor);
+        let outcome = atomize_molecule(&ctx, &m, body, &blobs, &atoms).await;
+
+        let atom_count = match outcome {
+            Outcome::Atomized { atom_count } => atom_count,
+            other => panic!("expected Atomized, got {other:?}"),
+        };
+        assert!(atom_count >= 1, "real body must yield at least one atom");
+
+        // Atom text must come from the body, not from metadata like "manual".
+        let entries: Vec<_> = std::fs::read_dir(&atoms)
+            .expect("atoms dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        for entry in &entries {
+            let parsed = thoughts::parse_atom(&entry.path()).expect("parse atom");
+            assert_ne!(
+                parsed.meta.text.trim(), "manual",
+                "atom text must not be the source metadata value"
+            );
+            assert!(
+                parsed.meta.text.contains("Rust")
+                    || parsed.meta.text.contains("async")
+                    || parsed.meta.text.contains("borrow")
+                    || parsed.meta.text.contains("data races"),
+                "atom text must come from body: {:?}",
+                parsed.meta.text
+            );
+        }
     }
 
     // ---- linking: atomized -> linked --------------------------------------

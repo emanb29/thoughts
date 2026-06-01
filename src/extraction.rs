@@ -37,7 +37,7 @@ use crate::{Extraction, Kind, Molecule};
 /// triggered selectively.
 ///
 /// Format: `"v<N>"` where N is a monotonically increasing integer.
-pub const PROMPT_VERSION: &str = "v1";
+pub const PROMPT_VERSION: &str = "v2";
 
 // ---------------------------------------------------------------------------
 // AtomDraft -- the LLM's output before we assign an id / timestamp
@@ -76,17 +76,27 @@ pub struct AtomDraft {
 ///   and leave the molecule at `triaged` for a later retry, or mark it
 ///   atomized with zero atoms.
 pub trait AtomExtractor: Send + Sync {
-    /// Extract fine-grained atom drafts from `molecule` and its `extraction`.
+    /// Extract fine-grained atom drafts from the molecule's `body` text and its
+    /// optional `extraction` blob.
+    ///
+    /// `body` is the raw Markdown body of the molecule (everything after the
+    /// YAML frontmatter). The extractor must NEVER use frontmatter/metadata
+    /// fields (such as `source`, `origin`, or `tags`) as extraction input;
+    /// those are provenance metadata, not the user's captured thought.
     ///
     /// `extraction` is `None` for plain-text captures (molecules with no blob).
-    /// Implementations may still produce atoms from `molecule`'s body in that
-    /// case (e.g. the molecule's own Markdown body).
+    /// When present, the extraction's transcript/body/description/title takes
+    /// precedence over `body` as the richest available text.
+    ///
+    /// When the best available text is empty or whitespace, implementations
+    /// must return `Ok(vec![])` — never fabricate atoms from metadata.
     ///
     /// Returns a boxed future so the trait is dyn-compatible and can be used
     /// as a `Box<dyn AtomExtractor>` / `Arc<dyn AtomExtractor>` in the daemon.
     fn extract<'a>(
         &'a self,
         molecule: &'a Molecule,
+        body: &'a str,
         extraction: Option<&'a Extraction>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = eyre::Result<Vec<AtomDraft>>> + Send + 'a>>;
 
@@ -117,10 +127,11 @@ pub struct FakeExtractor;
 impl AtomExtractor for FakeExtractor {
     fn extract<'a>(
         &'a self,
-        molecule: &'a Molecule,
+        _molecule: &'a Molecule,
+        body: &'a str,
         extraction: Option<&'a Extraction>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = eyre::Result<Vec<AtomDraft>>> + Send + 'a>> {
-        let text = best_text_for_extraction(molecule, extraction);
+        let text = best_text_for_extraction(body, extraction);
         Box::pin(async move { Ok(fake_extract_text(&text)) })
     }
 
@@ -156,12 +167,21 @@ pub fn fake_extract_text(text: &str) -> Vec<AtomDraft> {
         .collect()
 }
 
-/// Choose the best text available for extraction: extraction body/transcript,
-/// or the molecule's own body (which may be empty for URL molecules before
-/// triage).
-fn best_text_for_extraction(molecule: &Molecule, extraction: Option<&Extraction>) -> String {
+/// Choose the best text available for extraction.
+///
+/// Priority order (richest first):
+/// 1. Extraction `transcript` (verbatim audio/video transcript)
+/// 2. Extraction `body` (full article / document body)
+/// 3. Extraction `description` (summary / abstract)
+/// 4. Extraction `title` (title-only fallback within the extraction blob)
+/// 5. The molecule `body` argument (the raw Markdown body of the captured thought)
+///
+/// If all of the above are empty or whitespace, returns an empty string.
+/// Callers that receive an empty string MUST return `Ok(vec![])` — metadata
+/// fields (source, origin, tags, etc.) must NEVER be fed to the extractor.
+fn best_text_for_extraction(body: &str, extraction: Option<&Extraction>) -> String {
     if let Some(ext) = extraction {
-        // Prefer transcript > body > description (richest first).
+        // Prefer transcript > body > description > title (richest first).
         if let Some(t) = &ext.transcript
             && !t.trim().is_empty() {
                 return t.clone();
@@ -179,12 +199,13 @@ fn best_text_for_extraction(molecule: &Molecule, extraction: Option<&Extraction>
                 return title.clone();
             }
     }
-    // Fallback: the molecule's origin URL or source label (gives at least one
-    // atom so tests can observe extraction ran).
-    molecule
-        .origin
-        .clone()
-        .unwrap_or_else(|| molecule.source.clone())
+    // Fallback: the molecule's own Markdown body (the captured thought text).
+    // If this is also empty, callers must return zero atoms — never fabricate
+    // from metadata.
+    if !body.trim().is_empty() {
+        return body.to_string();
+    }
+    String::new()
 }
 
 // ---------------------------------------------------------------------------
@@ -218,12 +239,13 @@ impl ClaudeCliExtractor {
 impl AtomExtractor for ClaudeCliExtractor {
     fn extract<'a>(
         &'a self,
-        molecule: &'a Molecule,
+        _molecule: &'a Molecule,
+        body: &'a str,
         extraction: Option<&'a Extraction>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = eyre::Result<Vec<AtomDraft>>> + Send + 'a>> {
+        let text = best_text_for_extraction(body, extraction);
         Box::pin(async move {
             use eyre::Context as _;
-            let text = best_text_for_extraction(molecule, extraction);
             if text.trim().is_empty() {
                 return Ok(vec![]);
             }
@@ -315,12 +337,13 @@ impl AnthropicApiExtractor {
 impl AtomExtractor for AnthropicApiExtractor {
     fn extract<'a>(
         &'a self,
-        molecule: &'a Molecule,
+        _molecule: &'a Molecule,
+        body: &'a str,
         extraction: Option<&'a Extraction>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = eyre::Result<Vec<AtomDraft>>> + Send + 'a>> {
+        let text = best_text_for_extraction(body, extraction);
         Box::pin(async move {
             use eyre::Context as _;
-            let text = best_text_for_extraction(molecule, extraction);
             if text.trim().is_empty() {
                 return Ok(vec![]);
             }
@@ -398,16 +421,24 @@ pub fn parse_anthropic_response_text(body: &[u8]) -> eyre::Result<String> {
 /// `PROMPT_VERSION` so rebuilds are auditable.
 fn system_prompt() -> String {
     format!(
-        "You are a knowledge-extraction assistant (prompt_version={PROMPT_VERSION}). \
-Your task: decompose the provided text into fine-grained, resolved, self-contained \
-knowledge atoms. Each atom is ONE claim, quote, question, or definition. \
-Referents must be resolved in each atom so it can be understood without context \
-(e.g. replace pronouns and abbreviations with their referents). \
+        "You are a personal knowledge-extraction assistant (prompt_version={PROMPT_VERSION}). \
+Your task: extract ONLY the user's own specific, novel, personal, or non-obvious claims, \
+ideas, observations, questions, and insights from the provided text. \
+Each extracted atom is ONE such item — a fine-grained, resolved, self-contained unit \
+of the user's thought. Resolve all referents in each atom so it stands alone \
+(replace pronouns and abbreviations with their referents).\n\
+\n\
+STRICT EXCLUSION RULE: Do NOT extract general knowledge, dictionary definitions, \
+encyclopedia-style facts, or widely-known background information that the user did \
+not personally originate or directly assert as their own view. If a sentence merely \
+restates common knowledge without the user's own framing or commentary, skip it.\n\
+\n\
+If the text contains NO atoms that meet this bar, return an empty JSON array: []\n\
+\n\
 Return ONLY a JSON array of objects, each with these fields:\n\
   \"text\": string  (the atom, ≤ 2 sentences)\n\
   \"kind\": \"claim\" | \"quote\" | \"question\" | \"definition\"\n\
   \"tags\": [string, ...]  (1-5 concise topic tags, snake_case, lowercase)\n\
-Produce as many atoms as the text warrants (1 for a tweet, many for an essay). \
 Do not wrap the JSON in a code fence. Output the raw JSON array only."
     )
 }
@@ -618,7 +649,7 @@ mod extraction_tests {
     async fn fake_extractor_uses_extraction_body() {
         let mol = sample_molecule();
         let ext = sample_extraction("Rust is memory safe. It uses a borrow checker.");
-        let drafts = FakeExtractor.extract(&mol, Some(&ext)).await.unwrap();
+        let drafts = FakeExtractor.extract(&mol, "", Some(&ext)).await.unwrap();
         assert!(!drafts.is_empty());
         assert!(
             drafts.iter().any(|d| d.text.contains("Rust") || d.text.contains("borrow")),
@@ -627,11 +658,39 @@ mod extraction_tests {
     }
 
     #[tokio::test]
-    async fn fake_extractor_falls_back_to_origin_when_no_extraction() {
+    async fn fake_extractor_uses_molecule_body_when_no_extraction() {
         let mol = sample_molecule();
-        let drafts = FakeExtractor.extract(&mol, None).await.unwrap();
-        // With no extraction, falls back to origin URL -> at least one atom.
-        assert!(!drafts.is_empty());
+        // Pass a real body; no extraction. Must extract from body, not metadata.
+        let drafts = FakeExtractor
+            .extract(&mol, "I believe concurrency is hard. Rust helps.", None)
+            .await
+            .unwrap();
+        assert!(!drafts.is_empty(), "expected atoms from molecule body");
+        assert!(
+            drafts.iter().any(|d| d.text.contains("concurrency") || d.text.contains("Rust")),
+            "atoms must come from the body, not metadata: {drafts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_extractor_empty_body_and_no_extraction_yields_zero_atoms() {
+        let mol = sample_molecule();
+        // Empty body + no extraction -> zero atoms (must NOT fall back to source/"manual").
+        let drafts = FakeExtractor.extract(&mol, "", None).await.unwrap();
+        assert!(
+            drafts.is_empty(),
+            "empty body + no extraction must yield zero atoms, got: {drafts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_extractor_whitespace_body_yields_zero_atoms() {
+        let mol = sample_molecule();
+        let drafts = FakeExtractor.extract(&mol, "   \n\t  ", None).await.unwrap();
+        assert!(
+            drafts.is_empty(),
+            "whitespace-only body must yield zero atoms, got: {drafts:?}"
+        );
     }
 
     // ---- claude CLI argv builder ------------------------------------------
@@ -851,5 +910,50 @@ mod extraction_tests {
             sp.contains(PROMPT_VERSION),
             "system_prompt must contain PROMPT_VERSION={PROMPT_VERSION}"
         );
+    }
+
+    #[test]
+    fn system_prompt_excludes_common_knowledge_instruction() {
+        let sp = system_prompt();
+        // The prompt must instruct the model to exclude general/common knowledge.
+        assert!(
+            sp.to_ascii_lowercase().contains("general knowledge")
+                || sp.to_ascii_lowercase().contains("common knowledge"),
+            "system_prompt must contain exclusion rule for common/general knowledge: {sp}"
+        );
+    }
+
+    #[test]
+    fn best_text_prefers_extraction_transcript_over_body_arg() {
+        let ext = sample_extraction("extraction body text");
+        let mut ext_with_transcript = ext.clone();
+        ext_with_transcript.transcript = Some("verbatim transcript".into());
+        let result = best_text_for_extraction("molecule body", Some(&ext_with_transcript));
+        assert_eq!(result, "verbatim transcript", "transcript must win");
+    }
+
+    #[test]
+    fn best_text_falls_back_to_molecule_body_when_extraction_empty() {
+        let mut ext = sample_extraction("");
+        ext.body = None;
+        ext.transcript = None;
+        ext.description = None;
+        ext.title = None;
+        let result = best_text_for_extraction("molecule body text", Some(&ext));
+        assert_eq!(result, "molecule body text", "must fall back to molecule body");
+    }
+
+    #[test]
+    fn best_text_returns_empty_when_all_sources_empty() {
+        let result = best_text_for_extraction("", None);
+        assert!(result.is_empty(), "must return empty string when nothing available");
+    }
+
+    #[test]
+    fn best_text_never_uses_metadata_fields() {
+        // Passing an empty body and no extraction must return empty (not "manual" or a URL).
+        let result = best_text_for_extraction("", None);
+        assert_ne!(result, "manual", "must not fall back to source metadata");
+        assert!(!result.contains("https://"), "must not fall back to origin URL");
     }
 }
