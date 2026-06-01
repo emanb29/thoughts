@@ -1,5 +1,5 @@
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eyre::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -66,6 +66,10 @@ enum Cmd {
     /// Steps: scan atoms dir, re-embed via DualEmbedder, upsert all nodes,
     /// then run a full clean link rebuild (bounded diversity-pruned out-degree).
     Rebuild,
+    /// Run one on-demand triage round (drain all actionable molecules through
+    /// all pipeline phases) with rich progress output. Equivalent to starting
+    /// the daemon with `--once`, but friendlier for interactive use.
+    Triage,
 }
 
 #[derive(Copy, Clone, ValueEnum, Serialize)]
@@ -698,7 +702,50 @@ fn main() -> Result<()> {
         Cmd::Doctor => doctor(),
         Cmd::AuthAll => auth_all(),
         Cmd::Rebuild => rebuild(),
+        Cmd::Triage => triage(),
     }
+}
+
+/// Compute the path of a sibling binary sitting next to `current_exe`.
+///
+/// Given the path of the currently-running executable (e.g. `/usr/local/bin/t`)
+/// and the name of a sibling binary (e.g. `"thought-universe-triage"`), returns
+/// `<parent-dir>/<name><EXE_SUFFIX>`. Pure: no filesystem access, no process
+/// spawning — safe to unit-test with any fake path.
+fn sibling_binary(current_exe: &Path, name: &str) -> PathBuf {
+    let suffix = std::env::consts::EXE_SUFFIX; // ".exe" on Windows, "" elsewhere
+    let filename = format!("{name}{suffix}");
+    match current_exe.parent() {
+        Some(dir) => dir.join(filename),
+        None => PathBuf::from(filename),
+    }
+}
+
+/// Run one on-demand triage round by delegating to the `thought-universe-triage`
+/// daemon binary with `--once`. The sibling binary next to the current executable
+/// is preferred; falls back to PATH resolution if not found there.
+fn triage() -> Result<()> {
+    use std::process::Command;
+
+    let sibling = std::env::current_exe()
+        .ok()
+        .map(|exe| sibling_binary(&exe, "thought-universe-triage"));
+
+    let program: std::ffi::OsString = match sibling {
+        Some(ref p) if p.is_file() => p.as_os_str().to_owned(),
+        _ => "thought-universe-triage".into(),
+    };
+
+    let status = Command::new(&program)
+        .arg("--once")
+        .status()
+        .with_context(|| format!("launching {}", program.to_string_lossy()))?;
+
+    if !status.success() {
+        let code = status.code().unwrap_or(1);
+        eyre::bail!("thought-universe-triage --once exited with code {code}");
+    }
+    Ok(())
 }
 
 /// Regenerate the derived vector index from canonical atom .md files.
@@ -775,6 +822,30 @@ fn rebuild() -> Result<()> {
     })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod sibling_binary_tests {
+    use super::sibling_binary;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn sibling_is_in_same_dir_as_current_exe() {
+        let exe = Path::new("/usr/local/bin/t");
+        let got = sibling_binary(exe, "thought-universe-triage");
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let expected = PathBuf::from(format!("/usr/local/bin/thought-universe-triage{suffix}"));
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn sibling_with_no_parent_uses_bare_name() {
+        // Path with no parent component (edge case: bare filename).
+        let exe = Path::new("t");
+        let got = sibling_binary(exe, "thought-universe-triage");
+        let suffix = std::env::consts::EXE_SUFFIX;
+        assert_eq!(got, PathBuf::from(format!("thought-universe-triage{suffix}")));
+    }
 }
 
 #[cfg(test)]

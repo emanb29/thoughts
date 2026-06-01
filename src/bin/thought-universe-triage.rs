@@ -1,8 +1,10 @@
+use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Duration;
 
 use clap::Parser;
 use eyre::{Context, Result};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use reqwest::{StatusCode, redirect::Policy};
 use thoughts::{
     Attachment, AttachmentKind, Author, Comment, ContentType, Extraction, Molecule, blobs_dir,
@@ -216,7 +218,7 @@ async fn main() -> Result<()> {
     };
 
     if cli.once {
-        return tick(&ctx).await;
+        return run_once(&ctx).await;
     }
 
     let mut ticker = interval(Duration::from_secs(cli.interval));
@@ -240,6 +242,216 @@ async fn main() -> Result<()> {
             }
         }
     }
+}
+
+/// Classify an `Outcome` into a human-readable result line and the next state
+/// string (for deciding whether to continue draining).
+///
+/// Returns `(state_str, result_line)` where `state_str` is the state the
+/// molecule will be in after `apply()` resolves the outcome.
+fn outcome_display(outcome: &Outcome, id_short: &str, max_attempts: u32, attempts_before: u32) -> (String, String) {
+    match outcome {
+        Outcome::Triaged { .. } => (
+            STATE_TRIAGED.to_string(),
+            format!("✓ {id_short} triaged"),
+        ),
+        Outcome::Atomized { atom_count } => (
+            STATE_ATOMIZED.to_string(),
+            format!("✓ {id_short} atomized ({atom_count} atoms)"),
+        ),
+        Outcome::Linked { node_count } => (
+            STATE_LINKED.to_string(),
+            format!("✓ {id_short} linked ({node_count} edges)"),
+        ),
+        Outcome::NeedsAuth { provider } => (
+            STATE_NEEDS_AUTH.to_string(),
+            format!("! {id_short} needs_auth ({provider})"),
+        ),
+        Outcome::Dead { reason } => (
+            STATE_DEAD.to_string(),
+            format!("✗ {id_short} dead ({})", reason.lines().next().unwrap_or("")),
+        ),
+        Outcome::Unavailable { reason } => {
+            let next_attempts = attempts_before.saturating_add(1);
+            let state = if next_attempts >= max_attempts {
+                STATE_DEAD.to_string()
+            } else {
+                STATE_UNAVAILABLE.to_string()
+            };
+            (state, format!("… {id_short} unavailable (will retry): {}", reason.lines().next().unwrap_or("")))
+        }
+    }
+}
+
+/// Returns true when the state string represents a state where the drain loop
+/// should continue to the next pipeline phase.
+fn is_forward_state(state: &str) -> bool {
+    matches!(state, STATE_TRIAGED | STATE_ATOMIZED)
+}
+
+/// One on-demand triage round: drain each actionable molecule through all
+/// pipeline phases in a single pass, with rich progress output.
+///
+/// Unlike `tick()` (which advances each molecule by exactly one state per call),
+/// `run_once` fully drains each molecule — raw → triaged → atomized → linked —
+/// in sequence before moving on. This is appropriate for interactive use where
+/// the user wants to see the full outcome immediately.
+///
+/// Progress UX:
+/// - TTY: MultiProgress with an overall bar (molecules) + per-phase spinner.
+/// - Non-TTY (piped/CI): plain per-molecule result lines on stderr.
+///
+/// Does NOT run `tick_periodic` (the 7-day full relink); that remains
+/// daemon-scheduled only.
+async fn run_once(ctx: &Ctx) -> Result<()> {
+    let root = thoughts_dir();
+    let paths = scan_molecules(&root)?;
+    let blobs = blobs_dir(&root);
+    let atoms = thoughts::atoms_dir(&root);
+
+    // Build the todo list: molecules with actionable work this round.
+    let mut todo: Vec<(std::path::PathBuf, thoughts::Molecule, String)> = Vec::new();
+    for path in paths {
+        let parsed = match parse_molecule(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("triage: skip {}: {e:#}", path.display());
+                continue;
+            }
+        };
+        let actionable = match parsed.meta.state.as_str() {
+            STATE_RAW | STATE_UNAVAILABLE => true,
+            STATE_TRIAGED | STATE_ATOMIZED => enrich_enabled(),
+            _ => false,
+        };
+        if !actionable {
+            continue;
+        }
+        if !ready_for_retry(&parsed.meta, ctx.max_backoff) {
+            continue;
+        }
+        let short_id = parsed.meta.id.chars().take(8).collect::<String>();
+        todo.push((path, parsed.meta, short_id));
+    }
+
+    let total = todo.len();
+    let is_tty = std::io::stderr().is_terminal();
+
+    // Set up progress bars (hidden when not a TTY).
+    let mp = MultiProgress::new();
+    let bar = if is_tty && total > 0 {
+        let b = mp.add(ProgressBar::new(total as u64));
+        b.set_style(
+            ProgressStyle::default_bar()
+                .template("{bar:40.cyan/blue} {pos}/{len} molecules {msg}")
+                .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        b
+    } else {
+        ProgressBar::hidden()
+    };
+    let spinner = if is_tty && total > 0 {
+        let s = mp.add(ProgressBar::new_spinner());
+        s.enable_steady_tick(Duration::from_millis(100));
+        s
+    } else {
+        ProgressBar::hidden()
+    };
+
+    // Counters for the summary line.
+    let mut count_triaged = 0usize;
+    let mut count_atomized = 0usize;
+    let mut count_linked = 0usize;
+    let mut count_needs_auth = 0usize;
+    let mut count_dead = 0usize;
+    let mut count_unavailable = 0usize;
+
+    for (path, meta, short_id) in todo {
+        let mol_id = meta.id.clone();
+        // Drain this molecule through all forward-progress phases.
+        let mut final_result_line = format!("… {short_id} no-op");
+        loop {
+            // Re-parse to get current state (updated by the previous apply).
+            let parsed = match parse_molecule(&path) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("triage: re-parse {}: {e:#}", path.display());
+                    break;
+                }
+            };
+            let cur_state = parsed.meta.state.clone();
+            let attempts_before = parsed.meta.attempts.unwrap_or(0);
+
+            // Determine the phase to run for this state.
+            let phase = match cur_state.as_str() {
+                STATE_RAW | STATE_UNAVAILABLE => "fetch",
+                STATE_TRIAGED if enrich_enabled() => "atomize",
+                STATE_ATOMIZED if enrich_enabled() => "link",
+                _ => break, // reached a terminal or non-forward state
+            };
+
+            spinner.set_message(format!("{short_id} · {phase}"));
+
+            let outcome = match phase {
+                "fetch" => process(ctx, &parsed.meta, &blobs).await,
+                "atomize" => atomize_molecule(ctx, &parsed.meta, &blobs, &atoms).await,
+                "link" => do_link_molecule(ctx, &parsed.meta, &parsed.body, &atoms).await,
+                _ => unreachable!(),
+            };
+
+            let (next_state, result_line) =
+                outcome_display(&outcome, &short_id, ctx.max_attempts, attempts_before);
+            final_result_line = result_line;
+
+            apply(&path, parsed.meta, parsed.body, outcome, ctx.max_attempts)?;
+
+            // Continue draining only on forward-progress states.
+            if !is_forward_state(&next_state) {
+                break;
+            }
+        }
+
+        // Tally the final state of this molecule.
+        let final_parsed = parse_molecule(&path).ok();
+        let final_state = final_parsed
+            .as_ref()
+            .map(|p| p.meta.state.as_str())
+            .unwrap_or("");
+        match final_state {
+            STATE_TRIAGED => count_triaged += 1,
+            STATE_ATOMIZED => count_atomized += 1,
+            STATE_LINKED => count_linked += 1,
+            STATE_NEEDS_AUTH => count_needs_auth += 1,
+            STATE_DEAD => count_dead += 1,
+            STATE_UNAVAILABLE => count_unavailable += 1,
+            _ => {}
+        }
+
+        if is_tty {
+            mp.println(&final_result_line).ok();
+        } else {
+            eprintln!("{final_result_line}");
+        }
+        bar.set_message(mol_id);
+        bar.inc(1);
+    }
+
+    spinner.finish_and_clear();
+    bar.finish_and_clear();
+
+    // One-line summary.
+    let summary = format!(
+        "triage round: {count_linked} linked, {count_atomized} atomized, \
+         {count_triaged} triaged, {count_needs_auth} needs_auth, \
+         {count_dead} dead, {count_unavailable} unavailable ({total} total)"
+    );
+    if is_tty {
+        mp.println(&summary).ok();
+    } else {
+        eprintln!("{summary}");
+    }
+
+    Ok(())
 }
 
 async fn tick(ctx: &Ctx) -> Result<()> {
