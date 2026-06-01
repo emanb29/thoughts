@@ -85,6 +85,14 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Explore the knowledgebase without a query: cluster atoms + molecules by
+    /// their similarity-link connected components (the "themes" that have
+    /// emerged), largest first, each labeled by its members' most-common tags.
+    Explore {
+        /// Maximum number of clusters to show.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 #[derive(Copy, Clone, ValueEnum, Serialize)]
@@ -721,6 +729,7 @@ fn main() -> Result<()> {
         Cmd::Rebuild => rebuild(),
         Cmd::Triage => triage(),
         Cmd::Search { query, limit } => search(query, limit),
+        Cmd::Explore { limit } => explore(limit),
     }
 }
 
@@ -943,6 +952,189 @@ fn molecule_preview(root: &Path, ulid: &str) -> String {
         }
     }
     format!("(molecule {ulid} missing)")
+}
+
+/// Explore the knowledgebase by clustering linked nodes (atoms + molecules)
+/// into similarity-link connected components — the "themes" that have emerged.
+/// Reads the link graph from the index, groups by connected component, and
+/// prints each multi-node cluster (largest first) with a tag-derived theme.
+fn explore(limit: usize) -> Result<()> {
+    use std::collections::BTreeMap;
+    use thoughts::embedding::EmbeddingSpace;
+
+    let limit = limit.max(1);
+    let root = thoughts_dir();
+    let atoms_dir = thoughts::atoms_dir(&root);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime for explore")?;
+
+    rt.block_on(async move {
+        let index = thoughts::index::LanceDbIndex::open(thoughts::index_dir(&root))
+            .context("opening LanceDB index")?;
+        let nodes = index.list_all_nodes().await.context("listing index nodes")?;
+        if nodes.is_empty() {
+            println!("Knowledgebase is empty. Capture with `t add`, then `t triage`.");
+            return Ok::<(), eyre::Report>(());
+        }
+
+        // Cluster within the space that has vectors: primary if any node has a
+        // primary vector, else the local (secondary) fallback space.
+        let space = if nodes.iter().any(|n| n.primary_vec.is_some()) {
+            EmbeddingSpace::Primary
+        } else {
+            EmbeddingSpace::Secondary
+        };
+
+        let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let mut edges: Vec<(String, String)> = Vec::new();
+        for n in &nodes {
+            for e in index.edges_from(&n.id, space).await.context("reading edges")? {
+                edges.push((e.from_id, e.to_id));
+            }
+        }
+
+        let mut comps = connected_components(&ids, &edges);
+        comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
+        let singletons = comps.iter().filter(|c| c.len() == 1).count();
+        let clusters: Vec<&Vec<String>> = comps.iter().filter(|c| c.len() >= 2).collect();
+
+        if clusters.is_empty() {
+            println!(
+                "No clusters yet — {} node(s), none linked. Run `t triage`/`t rebuild` to build links, or capture more related thoughts.",
+                ids.len()
+            );
+            return Ok(());
+        }
+
+        println!(
+            "{} cluster(s) in the {} space (+{singletons} unlinked node(s)):",
+            clusters.len(),
+            space_name(space),
+        );
+        for (ci, comp) in clusters.iter().take(limit).enumerate() {
+            let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut lines: Vec<String> = Vec::new();
+            for id in comp.iter() {
+                let (tier, ulid) = split_node_id(id).unwrap_or(("?", id.as_str()));
+                match tier {
+                    "atom" => {
+                        if let Ok(a) = thoughts::parse_atom(&atoms_dir.join(format!("{ulid}.md"))) {
+                            for t in &a.meta.tags {
+                                *tag_counts.entry(t.clone()).or_default() += 1;
+                            }
+                            lines.push(format!("    [atom]     {}", truncate(&a.meta.text, 90)));
+                        }
+                    }
+                    "molecule" => lines.push(format!(
+                        "    [molecule] {}",
+                        truncate(&molecule_preview(&root, ulid), 90)
+                    )),
+                    other => lines.push(format!("    [{other}] {ulid}")),
+                }
+            }
+            let theme = top_tags(&tag_counts, 3);
+            let theme_str = if theme.is_empty() {
+                String::new()
+            } else {
+                format!("  \u{b7}  theme: {}", theme.join(", "))
+            };
+            println!("\nCluster {} \u{2014} {} nodes{theme_str}", ci + 1, comp.len());
+            for l in lines.iter().take(12) {
+                println!("{l}");
+            }
+            if lines.len() > 12 {
+                println!("    \u{2026} and {} more", lines.len() - 12);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Group node ids into connected components over an undirected edge list
+/// (union-find). Ids untouched by any edge form singleton components.
+fn connected_components(ids: &[String], edges: &[(String, String)]) -> Vec<Vec<String>> {
+    use std::collections::HashMap;
+    let mut parent: HashMap<String, String> = ids.iter().map(|i| (i.clone(), i.clone())).collect();
+    for (a, b) in edges {
+        // Skip edges referencing ids not in the node set.
+        if !parent.contains_key(a) || !parent.contains_key(b) {
+            continue;
+        }
+        let ra = uf_find(&parent, a);
+        let rb = uf_find(&parent, b);
+        if ra != rb {
+            parent.insert(ra, rb);
+        }
+    }
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for id in ids {
+        let r = uf_find(&parent, id);
+        groups.entry(r).or_default().push(id.clone());
+    }
+    groups.into_values().collect()
+}
+
+/// Union-find root lookup (no path compression — fine at personal scale).
+fn uf_find(parent: &std::collections::HashMap<String, String>, x: &str) -> String {
+    let mut cur = x.to_string();
+    loop {
+        match parent.get(&cur) {
+            Some(p) if p != &cur => cur = p.clone(),
+            _ => return cur,
+        }
+    }
+}
+
+/// Top-N tags by descending frequency (ties broken alphabetically).
+fn top_tags(counts: &std::collections::BTreeMap<String, usize>, n: usize) -> Vec<String> {
+    let mut v: Vec<(&String, &usize)> = counts.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    v.into_iter().take(n).map(|(t, _)| t.clone()).collect()
+}
+
+/// Human label for an embedding space (shown in `t explore`/`t search`).
+fn space_name(space: thoughts::embedding::EmbeddingSpace) -> &'static str {
+    use thoughts::embedding::EmbeddingSpace;
+    match space {
+        EmbeddingSpace::Primary => "gemini (primary)",
+        EmbeddingSpace::Secondary => "local (fallback)",
+    }
+}
+
+#[cfg(test)]
+mod explore_helper_tests {
+    use super::{connected_components, top_tags};
+    use std::collections::BTreeMap;
+
+    fn s(x: &str) -> String {
+        x.to_string()
+    }
+
+    #[test]
+    fn connected_components_groups_linked_nodes() {
+        let ids = vec![s("a"), s("b"), s("c"), s("d")];
+        let edges = vec![(s("a"), s("b")), (s("b"), s("c"))];
+        let mut comps = connected_components(&ids, &edges);
+        comps.sort_by_key(|c| c.len());
+        assert_eq!(comps.len(), 2, "expected {{d}} and {{a,b,c}}");
+        assert_eq!(comps[0], vec![s("d")]);
+        let mut big = comps[1].clone();
+        big.sort();
+        assert_eq!(big, vec![s("a"), s("b"), s("c")]);
+    }
+
+    #[test]
+    fn top_tags_orders_by_frequency_then_alpha() {
+        let mut c = BTreeMap::new();
+        c.insert(s("rust"), 3);
+        c.insert(s("design"), 1);
+        c.insert(s("embeddings"), 3);
+        assert_eq!(top_tags(&c, 2), vec![s("embeddings"), s("rust")]);
+    }
 }
 
 #[cfg(test)]
