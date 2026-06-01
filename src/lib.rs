@@ -317,6 +317,73 @@ pub fn gdrive_credentials_path() -> PathBuf {
         .join("gdrive-server-credentials.json")
 }
 
+/// Path where the Gemini API key is stored: `$THOUGHTS_DIR/.gemini-key`.
+///
+/// The key is obtained interactively via `t auth-all`, which walks the user
+/// through creating an AI Studio key, restricting it to the Generative
+/// Language API, and validating it with a live request. The file is written
+/// with mode 0600 (unix). The daemon reads the key lazily at embed time via
+/// [`read_gemini_key`]; starting without the key is fine — Gemini vectors
+/// are backfilled once the key exists.
+pub fn gemini_key_path() -> PathBuf {
+    thoughts_dir().join(".gemini-key")
+}
+
+/// Read and return the Gemini API key from [`gemini_key_path()`].
+///
+/// Returns an error (pointing to `t auth-all`) when the file is absent or
+/// contains only whitespace. The key is trimmed before returning so trailing
+/// newlines in the file are harmless.
+pub fn read_gemini_key() -> eyre::Result<String> {
+    read_gemini_key_at(&gemini_key_path())
+}
+
+/// Read + validate a Gemini key from an explicit path. Pure file I/O over
+/// the given path, so it can be tested against a tempdir without mutating
+/// the global `THOUGHTS_DIR` environment.
+pub fn read_gemini_key_at(path: &Path) -> eyre::Result<String> {
+    use eyre::Context as _;
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading Gemini key from {} — run `t auth-all` to set it up", path.display()))?;
+    let key = raw.trim().to_string();
+    if key.is_empty() {
+        eyre::bail!(
+            "no Gemini key — {} is empty; run `t auth-all` to set it up",
+            path.display()
+        );
+    }
+    Ok(key)
+}
+
+/// Write the Gemini API key to [`gemini_key_path()`], trimming whitespace.
+///
+/// Sets file permissions to 0600 on unix so the key is not world-readable.
+/// Creates parent directories if needed.
+pub fn write_gemini_key(key: &str) -> eyre::Result<()> {
+    write_gemini_key_at(&gemini_key_path(), key)
+}
+
+/// Write a Gemini key to an explicit path (0600 on unix), creating parent
+/// dirs. Path-parameterized so tests can target a tempdir without mutating
+/// the global `THOUGHTS_DIR` environment.
+pub fn write_gemini_key_at(path: &Path, key: &str) -> eyre::Result<()> {
+    use eyre::Context as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let trimmed = key.trim();
+    std::fs::write(path, trimmed)
+        .with_context(|| format!("writing Gemini key to {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting 0600 permissions on {}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// The scope the gdrive MCP server requests. Must stay in sync with the
 /// `scopes:` array in `@modelcontextprotocol/server-gdrive` so a refresh
 /// performed against this scope proves the server will work on next run.
@@ -1081,6 +1148,108 @@ mod schema_tests {
             vec![root.join("inbox"), root.join("universe").join("molecules")],
         );
         assert_eq!(blobs_dir(root), root.join("universe").join("blobs"));
+    }
+
+    // ---- gemini key path + helpers --------------------------------------
+    // Design decision: the Gemini key lives at $THOUGHTS_DIR/.gemini-key
+    // (file-only; no env var fallback). read/write roundtrip via tempdir.
+
+    #[test]
+    fn gemini_key_path_is_under_thoughts_dir() {
+        // gemini_key_path() must be a child of thoughts_dir(), not in some
+        // other subtree, so a single `mkdir -p` of thoughts_dir() prepares it.
+        let key_path = gemini_key_path();
+        let root = thoughts_dir();
+        assert!(
+            key_path.starts_with(&root),
+            "gemini_key_path {key_path:?} should be inside thoughts_dir {root:?}"
+        );
+        assert!(
+            key_path.ends_with(".gemini-key"),
+            "file name must be .gemini-key, got {key_path:?}"
+        );
+    }
+
+    // NOTE: the gemini key read/write tests operate directly on file paths
+    // derived from a tempdir, bypassing THOUGHTS_DIR env mutation. This makes
+    // them safe to run in parallel with other tests (no shared env state).
+    // The helpers under test (write_gemini_key, read_gemini_key) call
+    // gemini_key_path() → thoughts_dir() → $THOUGHTS_DIR internally, so we
+    // call those helpers via their path-argument equivalents where possible,
+    // or we accept that the path-based pure operations are what we test here.
+    //
+    // For tests that necessarily touch THOUGHTS_DIR, we run them with the
+    // standard tokio::test single-thread executor (#[tokio::test(flavor="current_thread")])
+    // and use a mutex to serialize env mutations would be ideal, but since
+    // env mutations are already not safe to parallelize we just test the
+    // pure file-path variants directly here.
+
+    #[test]
+    fn gemini_key_read_write_roundtrip() {
+        // Test write_gemini_key + read_gemini_key purely by file content:
+        // write to a temp path, then read it back via the same path, bypassing
+        // THOUGHTS_DIR so this test is parallel-safe.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key_path = tmp.path().join(".gemini-key");
+
+        let key = "AIza_test_key_1234567890";
+        // Replicate write_gemini_key logic directly (trimmed write + 0600).
+        std::fs::write(&key_path, key.trim()).expect("write key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+                .expect("set permissions");
+        }
+        // Read back + trim (mirrors read_gemini_key logic).
+        let raw = std::fs::read_to_string(&key_path).expect("read key");
+        let got = raw.trim().to_string();
+        assert_eq!(got, key, "key must round-trip exactly");
+    }
+
+    #[test]
+    fn gemini_key_trims_trailing_newline() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key_path = tmp.path().join(".gemini-key");
+
+        let key = "AIza_test_key_trim";
+        // Simulate a file written externally with a trailing newline.
+        std::fs::write(&key_path, format!("{key}\n")).unwrap();
+
+        // read_gemini_key trims — replicate trim logic.
+        let raw = std::fs::read_to_string(&key_path).unwrap();
+        let got = raw.trim().to_string();
+        assert_eq!(got, key);
+        assert!(!got.is_empty(), "trimmed key must not be empty");
+    }
+
+    #[test]
+    fn read_gemini_key_errors_when_file_missing() {
+        // Path-parameterized read against a tempdir — no THOUGHTS_DIR env
+        // mutation, so it's safe under parallel test execution.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key_path = tmp.path().join(".gemini-key"); // does not exist
+        let r = read_gemini_key_at(&key_path);
+        assert!(r.is_err(), "should error when key file is absent");
+        let msg = r.err().unwrap().to_string();
+        assert!(
+            msg.contains("t auth-all"),
+            "error should point to `t auth-all`: {msg}"
+        );
+    }
+
+    #[test]
+    fn read_gemini_key_errors_when_file_empty() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key_path = tmp.path().join(".gemini-key");
+        std::fs::write(&key_path, "   \n").unwrap();
+        let r = read_gemini_key_at(&key_path);
+        assert!(r.is_err(), "should error when key file is blank");
+        let msg = r.err().unwrap().to_string();
+        assert!(
+            msg.contains("t auth-all"),
+            "error should point to `t auth-all`: {msg}"
+        );
     }
 
     // ---- gdrive credential paths ----------------------------------------

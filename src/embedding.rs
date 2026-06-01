@@ -35,8 +35,9 @@
 //   FakeEmbedder       -- deterministic hash→fixed-dim; no I/O; two distinct
 //                         instances with different model_ids for dual-space
 //                         tests; supports an "error mode" to test fallback.
-//   GeminiEmbedder     -- reqwest POST to Google AI Studio; GEMINI_API_KEY or
-//                         GOOGLE_API_KEY from env; pure fns unit-tested.
+//   GeminiEmbedder     -- reqwest POST to Google AI Studio; key read lazily
+//                         at embed time from $THOUGHTS_DIR/.gemini-key (set
+//                         via `t auth-all`); pure fns unit-tested.
 //   FastembedEmbedder  -- fastembed/BGE (CARGO FEATURE "fastembed", OFF by
 //                         default); stub type always present in the type system
 //                         so dual-space logic compiles without the feature.
@@ -250,8 +251,11 @@ pub fn fake_embed_text(text: &str, seed: u64, dim: usize) -> Vec<f32> {
 /// The primary embedder: calls the Google AI Studio Embeddings API.
 ///
 /// Model: `gemini-embedding-2` (free-tier accessible, state-of-the-art as of
-/// May 2026). Reads `GEMINI_API_KEY` from the environment, falling back to
-/// `GOOGLE_API_KEY`.
+/// May 2026). Reads the API key lazily at embed time from
+/// `$THOUGHTS_DIR/.gemini-key` via [`thoughts::read_gemini_key`]. The key is
+/// NOT read at construction time so the daemon can start without one — a
+/// missing key yields an error on first embed, marking nodes gemini-pending
+/// for later backfill once the key is written by `t auth-all`.
 ///
 /// Only the pure request/response functions are unit-tested; the live
 /// `embed()` implementation requires network access.
@@ -289,7 +293,10 @@ impl Embedder for GeminiEmbedder {
             if texts.is_empty() {
                 return Ok(vec![]);
             }
-            let api_key = gemini_api_key()?;
+            // Read the key lazily at embed time (not at construction). A missing
+            // key propagates as an error here; DualEmbedder catches it and marks
+            // the node gemini-pending for later backfill.
+            let api_key = crate::read_gemini_key()?;
             let body = build_gemini_request(&self.model, texts);
             let url = self.endpoint_url();
             let client = reqwest::Client::builder()
@@ -317,16 +324,6 @@ impl Embedder for GeminiEmbedder {
     fn model_id(&self) -> String {
         self.model.clone()
     }
-}
-
-/// Resolve the Google API key from the environment.
-///
-/// Checks `GEMINI_API_KEY` first, then `GOOGLE_API_KEY`. Pure in the sense
-/// that it only reads env vars (no network), so tests can set those vars.
-pub fn gemini_api_key() -> eyre::Result<String> {
-    std::env::var("GEMINI_API_KEY")
-        .or_else(|_| std::env::var("GOOGLE_API_KEY"))
-        .map_err(|_| eyre::eyre!("neither GEMINI_API_KEY nor GOOGLE_API_KEY is set"))
 }
 
 /// Build the JSON request body for the Gemini `batchEmbedContents` endpoint.

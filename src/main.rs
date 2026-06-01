@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use thoughts::{
     Molecule, Parsed, blobs_dir, copy_to_blob, gdrive_credentials_path, gdrive_oauth_keys_path,
-    gdrive_refresh_token_valid, now_rfc3339_seconds, parse_molecule, scan_molecules, thoughts_dir,
-    write_molecule,
+    gdrive_refresh_token_valid, gemini_key_path, now_rfc3339_seconds, parse_molecule,
+    read_gemini_key, scan_molecules, thoughts_dir, write_gemini_key, write_molecule,
 };
 use thoughts::embedding::DualEmbedder;
 use thoughts::index::{InMemoryIndex, IndexStore, rebuild_index_from_atoms};
@@ -478,28 +478,31 @@ fn auth_all() -> Result<()> {
     println!();
 
     // --- Gemini API key ---------------------------------------------------
-    // The Gemini key (GEMINI_API_KEY or GOOGLE_API_KEY) drives primary
-    // gemini-embedding-2 vectors. It is optional: the local fastembed secondary
-    // is always computed and used as a fallback. We just print guidance here;
-    // there's no interactive browser flow to launch for an API key.
-    if thoughts::doctor::gemini_key_present() {
-        let which = std::env::var("GEMINI_API_KEY")
-            .ok()
-            .map(|_| "GEMINI_API_KEY")
-            .or_else(|| std::env::var("GOOGLE_API_KEY").ok().map(|_| "GOOGLE_API_KEY"))
-            .unwrap_or("key");
-        println!("✓ gemini-key: {which} is set, skipping");
+    // The key lives ONLY at $THOUGHTS_DIR/.gemini-key (no env var fallback).
+    // Idempotence: if the file already exists AND the key inside validates
+    // against the Gemini API, skip the interactive flow.
+    let gemini_key_path = gemini_key_path();
+    let already_valid = if thoughts::doctor::gemini_key_present() {
+        // Quick live probe: try to embed a single short string.
+        match read_gemini_key() {
+            Ok(key) => validate_gemini_key_live(&key),
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+
+    if already_valid {
+        println!("✓ gemini-key: key file present and validates, skipping ({})", gemini_key_path.display());
         skipped += 1;
     } else {
-        println!("✗ gemini-key: neither GEMINI_API_KEY nor GOOGLE_API_KEY is set");
-        println!("    Primary Gemini embeddings will be skipped; local fastembed fallback is used.");
-        println!("    To enable: create a free key at https://aistudio.google.com/app/apikey");
-        println!("    Then add to your shell profile:");
-        println!("      export GEMINI_API_KEY=<your-key>");
-        println!("    Gemini vectors are backfilled automatically once the key is present.");
-        println!("    Opt out of enrichment entirely: THOUGHTS_ENRICH=0");
-        // This is advisory, not a hard failure — mark as skipped.
-        skipped += 1;
+        match gemini_auth_interactive(&gemini_key_path) {
+            Ok(()) => ran += 1,
+            Err(e) => {
+                eprintln!("✗ gemini-key: {e}");
+                failed.push("gemini-key");
+            }
+        }
     }
     println!();
 
@@ -516,6 +519,159 @@ fn auth_all() -> Result<()> {
         eyre::bail!("auth-all: {} flow(s) failed", failed.len());
     }
     Ok(())
+}
+
+/// Interactive Gemini key setup for `t auth-all`.
+///
+/// Walks the user through:
+///   1. Opening AI Studio to create the key.
+///   2. Reminding them to restrict it (Generative Language API only).
+///   3. Reading the key from stdin.
+///   4. Validating it with a live Gemini API request (reject + do NOT save on failure).
+///   5. Requiring an explicit "yes" confirmation that the key has been restricted.
+///   6. Saving to the key file (0600).
+///
+/// # Honesty note
+/// The key's restriction status cannot be verified server-side from the key
+/// value alone. Enforcement here is: guided steps + mandatory "yes" confirmation
+/// + functional validation (proves the key works, not that it's restricted).
+/// We document this honestly rather than pretending we can detect it.
+fn gemini_auth_interactive(key_path: &std::path::Path) -> eyre::Result<()> {
+    use std::io::{BufRead, Write};
+
+    const AISTUDIO_URL: &str = "https://aistudio.google.com/app/apikey";
+
+    println!("→ gemini-key: interactive setup");
+    println!();
+    println!("  Step 1: Open Google AI Studio and create a new API key.");
+    thoughts::doctor::open_url(AISTUDIO_URL);
+    println!("    URL: {AISTUDIO_URL}");
+    println!();
+    println!("  Step 2: RESTRICT the key to 'Generative Language API' only.");
+    println!("    In the key details, go to 'API restrictions' and select");
+    println!("    'Restrict key' → choose 'Generative Language API'.");
+    println!("    (We cannot verify restriction server-side; we rely on you to");
+    println!("     confirm this step. A compromised unrestricted key is a bigger risk.)");
+    println!();
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+
+    // Step 3: read the key.
+    print!("  Paste the API key here (then press Enter): ");
+    stdout.lock().flush().ok();
+    let mut key = String::new();
+    stdin.lock().read_line(&mut key)?;
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        eyre::bail!("no key entered; re-run `t auth-all` when ready");
+    }
+
+    // Step 4: validate with a live request.
+    println!();
+    println!("  Validating key against Gemini API...");
+    if !validate_gemini_key_live(&key) {
+        eyre::bail!(
+            "key validation failed — the key did not authenticate to the Gemini API. \
+             Check it is correct and not revoked, then re-run `t auth-all`."
+        );
+    }
+    println!("  ✓ Key authenticates successfully.");
+    println!();
+
+    // Step 5: require explicit restriction confirmation.
+    // We are honest that we cannot read back the restriction status from the
+    // key value; this step is a mandatory UX gate, not a technical check.
+    println!("  IMPORTANT: Did you restrict the key to 'Generative Language API' only?");
+    println!("  (A restricted key limits blast radius if the key is ever leaked.)");
+    print!("  Type 'yes' to confirm restriction, or anything else to abort: ");
+    stdout.lock().flush().ok();
+    let mut confirm = String::new();
+    stdin.lock().read_line(&mut confirm)?;
+    let restriction_confirmed = matches!(confirm.trim().to_ascii_lowercase().as_str(), "yes" | "y");
+
+    // Pure decision: saves only when both the key validates AND restriction is confirmed.
+    if !should_save_key(/* validates= */ true, restriction_confirmed) {
+        eyre::bail!(
+            "key not saved — please restrict it to 'Generative Language API' \
+             in AI Studio, then re-run `t auth-all`."
+        );
+    }
+
+    // Step 6: persist.
+    write_gemini_key(&key)?;
+    println!("  ✓ Key saved to {}", key_path.display());
+    Ok(())
+}
+
+/// Pure decision: should we persist the key given validation outcome and
+/// restriction confirmation?
+///
+/// Both conditions must be true:
+///   - `validates`: the key authenticated to the Gemini API (live probe passed).
+///   - `restriction_confirmed`: the user explicitly confirmed the key is
+///     restricted to "Generative Language API" only.
+///
+/// This cannot be a server-side check — the Gemini API does not expose the
+/// key's restriction policy in its responses. Enforcement is: guided steps +
+/// mandatory "yes" confirmation + functional validation. We document this
+/// honestly rather than pretending we can detect it server-side.
+pub fn should_save_key(validates: bool, restriction_confirmed: bool) -> bool {
+    validates && restriction_confirmed
+}
+
+/// Validate a Gemini API key with a live embedding request.
+///
+/// Sends a minimal `batchEmbedContents` request and returns `true` when the
+/// API returns HTTP 200. Returns `false` on any error (network, auth, etc.).
+/// This proves the key is functional but NOT that it is restricted — we
+/// cannot read restriction status from the API response.
+fn validate_gemini_key_live(key: &str) -> bool {
+    use thoughts::embedding::{build_gemini_request, parse_gemini_response};
+
+    let model = "gemini-embedding-2";
+    let texts = vec!["ping".to_string()];
+    let body = build_gemini_request(model, &texts);
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:batchEmbedContents",
+        model
+    );
+
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    rt.block_on(async {
+        let client = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let resp = match client
+            .post(&url)
+            .query(&[("key", key)])
+            .header("content-type", "application/json")
+            .body(match serde_json::to_vec(&body) {
+                Ok(b) => b,
+                Err(_) => return false,
+            })
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        parse_gemini_response(&bytes).is_ok()
+    })
 }
 
 fn gh_already_authed() -> bool {
@@ -727,5 +883,47 @@ mod github_ref_tests {
         // No `#`, and the `://` colon is not a valid ident char, so a real
         // URL falls through to normal url handling rather than expanding.
         assert_eq!(canonicalize_github_ref("https://github.com/o/r/issues/1"), None);
+    }
+}
+
+#[cfg(test)]
+mod should_save_key_tests {
+    use super::should_save_key;
+
+    // Truth table for the pure save decision.
+    // Both `validates` AND `restriction_confirmed` must be true to save.
+    // This is the minimal gate that (a) proves the key works and (b) enforces
+    // the guided restriction step. Neither alone is sufficient.
+
+    #[test]
+    fn saves_when_both_true() {
+        assert!(
+            should_save_key(true, true),
+            "key should be saved when it validates AND restriction is confirmed"
+        );
+    }
+
+    #[test]
+    fn does_not_save_when_not_validated() {
+        assert!(
+            !should_save_key(false, true),
+            "key must not be saved when validation failed, even if restriction is confirmed"
+        );
+    }
+
+    #[test]
+    fn does_not_save_when_restriction_not_confirmed() {
+        assert!(
+            !should_save_key(true, false),
+            "key must not be saved when restriction is not confirmed, even if it validates"
+        );
+    }
+
+    #[test]
+    fn does_not_save_when_both_false() {
+        assert!(
+            !should_save_key(false, false),
+            "key must not be saved when both conditions are false"
+        );
     }
 }

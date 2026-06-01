@@ -89,22 +89,22 @@ fn check_claude_cli() -> Prereq {
     }
 }
 
-/// Check whether a Gemini / Google AI Studio API key is present in the
-/// environment. Either `GEMINI_API_KEY` or `GOOGLE_API_KEY` is accepted
-/// (GeminiEmbedder checks both). The key is used for primary
+/// Check whether a Gemini API key file is present and non-empty at
+/// `$THOUGHTS_DIR/.gemini-key`. The key is used for primary
 /// `gemini-embedding-2` vectors; the local secondary (fastembed) always
-/// runs and is used as a fallback when this key is absent or the service
-/// is unreachable.
+/// runs and is used as a fallback when the key file is absent or the
+/// service is unreachable.
 pub fn check_gemini_key() -> Prereq {
-    let present = gemini_key_present();
-    let which = std::env::var("GEMINI_API_KEY")
-        .ok()
-        .map(|_| "GEMINI_API_KEY")
-        .or_else(|| std::env::var("GOOGLE_API_KEY").ok().map(|_| "GOOGLE_API_KEY"));
+    gemini_prereq(gemini_key_present(), &crate::gemini_key_path())
+}
+
+/// Build the `gemini-key` [`Prereq`] from a presence flag + the key path.
+/// Pure (no env / no I/O) so the note wording can be tested directly.
+fn gemini_prereq(present: bool, key_path: &std::path::Path) -> Prereq {
     let (status, note) = if present {
         (
             PrereqStatus::Present,
-            which.map(|k| format!("set via {k}")),
+            Some(format!("key file present: {}", key_path.display())),
         )
     } else {
         (
@@ -121,15 +121,20 @@ pub fn check_gemini_key() -> Prereq {
     }
 }
 
-/// Returns `true` when either `GEMINI_API_KEY` or `GOOGLE_API_KEY` is set
-/// to a non-empty value.
+/// Returns `true` when `$THOUGHTS_DIR/.gemini-key` exists and contains a
+/// non-empty (non-whitespace) key.
 ///
-/// Extracted as a pure helper so it can be tested without exec'ing
-/// subprocesses.
+/// Extracted as a pure helper (file I/O only, no network) so it can be
+/// tested in isolation via a THOUGHTS_DIR override pointing at a tempdir.
 pub fn gemini_key_present() -> bool {
-    std::env::var("GEMINI_API_KEY")
-        .or_else(|_| std::env::var("GOOGLE_API_KEY"))
-        .map(|v| !v.is_empty())
+    gemini_key_present_at(&crate::gemini_key_path())
+}
+
+/// [`gemini_key_present`] against an explicit path — pure file I/O, so tests
+/// can target a tempdir without mutating the global `THOUGHTS_DIR`.
+pub fn gemini_key_present_at(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .map(|s| !s.trim().is_empty())
         .unwrap_or(false)
 }
 
@@ -425,18 +430,25 @@ pub fn install_suggestions(name: &str, os: Os) -> Vec<String> {
             "Without `claude`, atom extraction is unavailable; molecules park at `triaged`.".into(),
             "Opt out of enrichment entirely: THOUGHTS_ENRICH=0".into(),
         ],
-        "gemini-key" => vec![
-            "Create a free Google AI Studio API key: https://aistudio.google.com/app/apikey".into(),
-            "  export GEMINI_API_KEY=<your-key>  (or GOOGLE_API_KEY=<your-key>)".into(),
-            "Without the key, Gemini primary embeddings are skipped; dual-embedding falls back".into(),
-            "  to the local fastembed secondary (bge-small-en-v1.5) for queries and linking.".into(),
-            "  Gemini vectors are backfilled automatically once the key is present.".into(),
-            "Opt out of enrichment entirely: THOUGHTS_ENRICH=0".into(),
-            "NOTE: local (secondary) embeddings + persistent index require building with:".into(),
-            "  cargo build --features fastembed   # local model (downloads ONNX on first run)".into(),
-            "  cargo build --features lancedb     # persistent Lance vector store".into(),
-            "  (lancedb needs the protobuf compiler: apt install protobuf-compiler / brew install protobuf)".into(),
-        ],
+        "gemini-key" => {
+            let key_path = crate::gemini_key_path();
+            vec![
+                "Run `t auth-all` for guided setup (opens AI Studio, validates key, saves restricted key).".into(),
+                "  OR manually:".into(),
+                "    1. Create a free key at: https://aistudio.google.com/app/apikey".into(),
+                "    2. RESTRICT it to 'Generative Language API' only (API restrictions tab).".into(),
+                format!("    3. Save the key to: {}", key_path.display()),
+                format!("       (file must be readable, mode 0600 recommended)"),
+                "Without the key, Gemini primary embeddings are skipped; dual-embedding falls back".into(),
+                "  to the local fastembed secondary (bge-small-en-v1.5) for queries and linking.".into(),
+                "  Gemini vectors are backfilled automatically once the key file exists.".into(),
+                "Opt out of enrichment entirely: THOUGHTS_ENRICH=0".into(),
+                "NOTE: local (secondary) embeddings + persistent index require building with:".into(),
+                "  cargo build --features fastembed   # local model (downloads ONNX on first run)".into(),
+                "  cargo build --features lancedb     # persistent Lance vector store".into(),
+                "  (lancedb needs the protobuf compiler: apt install protobuf-compiler / brew install protobuf)".into(),
+            ]
+        },
         "gdrive-mcp" => {
             let node_install = match os {
                 Os::Macos => "brew install node",
@@ -657,19 +669,32 @@ mod tests {
     }
 
     // gemini_key_present -----------------------------------------------------
+    // gemini_key_present() now reads $THOUGHTS_DIR/.gemini-key (no env vars).
+    // Tests use a tempdir override via THOUGHTS_DIR.
+
+    // These use gemini_key_present_at against a tempdir path — no THOUGHTS_DIR
+    // env mutation, so they're safe under parallel test execution.
+    #[test]
+    fn gemini_key_absent_when_file_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key_path = tmp.path().join(".gemini-key"); // does not exist
+        assert!(!gemini_key_present_at(&key_path), "false when key file does not exist");
+    }
 
     #[test]
-    fn gemini_key_absent_when_neither_var_set() {
-        // This test relies on neither GEMINI_API_KEY nor GOOGLE_API_KEY being
-        // set in the CI environment. If they are set (e.g. on a dev machine
-        // with a real key), the test is skipped to avoid false failures.
-        let gemini_set = std::env::var("GEMINI_API_KEY").is_ok();
-        let google_set = std::env::var("GOOGLE_API_KEY").is_ok();
-        if gemini_set || google_set {
-            // Can't make this assertion — at least one key is set.
-            return;
-        }
-        assert!(!gemini_key_present());
+    fn gemini_key_present_when_file_has_content() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key_path = tmp.path().join(".gemini-key");
+        std::fs::write(&key_path, "AIza_test_key").unwrap();
+        assert!(gemini_key_present_at(&key_path), "true when key file has content");
+    }
+
+    #[test]
+    fn gemini_key_absent_when_file_is_blank() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key_path = tmp.path().join(".gemini-key");
+        std::fs::write(&key_path, "  \n").unwrap();
+        assert!(!gemini_key_present_at(&key_path), "false when key file is blank");
     }
 
     // check_all cardinality --------------------------------------------------
@@ -716,14 +741,8 @@ mod tests {
 
     #[test]
     fn gemini_prereq_missing_has_fallback_note() {
-        // When the key is absent the note should reassure the user that local
-        // fastembed still works.
-        let gemini_set = std::env::var("GEMINI_API_KEY").is_ok();
-        let google_set = std::env::var("GOOGLE_API_KEY").is_ok();
-        if gemini_set || google_set {
-            return; // key present — this branch isn't reached
-        }
-        let p = check_gemini_key();
+        // Pure: build the "missing" prereq directly, no env / no file.
+        let p = gemini_prereq(false, std::path::Path::new("/nonexistent/.gemini-key"));
         assert!(matches!(p.status, PrereqStatus::Missing));
         let note = p.note.unwrap_or_default();
         assert!(

@@ -180,10 +180,10 @@ async fn main() -> Result<()> {
     let extractor: std::sync::Arc<dyn AtomExtractor> =
         std::sync::Arc::new(thoughts::extraction::ClaudeCliExtractor::default());
 
-    // Dual embedder: primary = Gemini (needs GEMINI_API_KEY; otherwise its
-    // vectors are deferred + backfilled). Secondary = real local fastembed
-    // BGE when built with `--features fastembed`, else a deterministic fake
-    // that keeps the daemon runnable offline / without the native model.
+    // Dual embedder: primary = Gemini (reads key from $THOUGHTS_DIR/.gemini-key
+    // at embed time; missing key defers vectors to gemini-pending backfill).
+    // Secondary = real local fastembed BGE when built with `--features fastembed`,
+    // else a deterministic fake that keeps the daemon runnable offline.
     #[cfg(feature = "fastembed")]
     let secondary: Box<dyn thoughts::embedding::Embedder> = Box::new(
         thoughts::embedding::FastembedEmbedder::new(
