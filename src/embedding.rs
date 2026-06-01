@@ -9,11 +9,8 @@
 //                      Best quality; computed when reachable. When Gemini is
 //                      unreachable a node is marked gemini-pending; the vector
 //                      is backfilled on a later pass.
-//   - SECONDARY space: A local model (production: fastembed/BGE; tests: Fake).
-//                      ALWAYS computed — free, offline, never fails. The heavy
-//                      `fastembed` crate is behind a Cargo feature
-//                      (`fastembed`) that is OFF by default so the sandbox
-//                      build and default `cargo test` stay green.
+//   - SECONDARY space: A local model (fastembed/BGE in production; FakeEmbedder
+//                      in tests). ALWAYS computed — free, offline, never fails.
 //
 // HARD INVARIANT (enforced by types and documented here):
 //   Vectors from different model_ids MUST NEVER be compared. Each space is
@@ -38,9 +35,7 @@
 //   GeminiEmbedder     -- reqwest POST to Google AI Studio; key read lazily
 //                         at embed time from $THOUGHTS_DIR/.gemini-key (set
 //                         via `t auth-all`); pure fns unit-tested.
-//   FastembedEmbedder  -- fastembed/BGE (CARGO FEATURE "fastembed", OFF by
-//                         default); stub type always present in the type system
-//                         so dual-space logic compiles without the feature.
+//   FastembedEmbedder  -- fastembed/BGE local embedder; always compiled in.
 
 use std::pin::Pin;
 use std::future::Future;
@@ -132,6 +127,7 @@ pub trait Embedder: Send + Sync {
     ///
     /// Returned as a boxed future for dyn-compatibility (same pattern as
     /// `AtomExtractor::extract`).
+    #[allow(clippy::type_complexity)] // boxed future is required for a dyn-compatible async trait
     fn embed<'a>(
         &'a self,
         texts: &'a [String],
@@ -390,19 +386,6 @@ pub fn parse_gemini_response(body: &[u8]) -> eyre::Result<Vec<Vec<f32>>> {
 // ---------------------------------------------------------------------------
 // FastembedEmbedder -- local BGE model (secondary/always-on role)
 // ---------------------------------------------------------------------------
-//
-// In production the secondary/local role is filled by `fastembed` (BGE-based).
-// The heavy `fastembed` crate is behind the `"fastembed"` Cargo feature (OFF
-// by default) so the sandbox build and `cargo test` stay green with just the
-// two Fakes.
-//
-// The TYPE `FastembedEmbedder` is always defined (feature-unconditional) so
-// that code which references it compiles everywhere. The feature gate only
-// covers the actual fastembed dependency and its `impl Embedder`.
-//
-// When the feature is disabled, `FastembedEmbedder::new()` returns an error
-// at runtime. This makes it safe to construct and embed behind the feature
-// gate in a binary without conditional compilation sprinkled throughout.
 
 /// Local embedder backed by `fastembed`/BGE.
 ///
@@ -412,16 +395,14 @@ pub fn parse_gemini_response(body: &[u8]) -> eyre::Result<Vec<Vec<f32>>> {
 /// a `FastembedEmbedder` alongside `GeminiEmbedder` and wrap both in a
 /// `DualEmbedder`.
 ///
-/// The underlying `fastembed` crate is a heavy native dependency. Enable the
-/// `"fastembed"` Cargo feature to activate it; the default build uses
-/// `FakeEmbedder` in the secondary slot instead.
+/// Building requires the protobuf compiler:
+/// `apt install protobuf-compiler` / `brew install protobuf`
 pub struct FastembedEmbedder {
     /// BGE model variant identifier, e.g. `"bge-small-en-v1.5"`.
     pub model: String,
     /// The underlying fastembed model, wrapped in a Mutex because
     /// `TextEmbedding::embed` takes `&mut self` but our trait requires `&self`.
     /// The Mutex provides interior mutability while keeping the type `Send + Sync`.
-    #[cfg(feature = "fastembed")]
     inner: std::sync::Mutex<fastembed::TextEmbedding>,
 }
 
@@ -435,25 +416,13 @@ impl FastembedEmbedder {
     ///
     /// On first use, `fastembed` downloads the ONNX model weights from Hugging
     /// Face Hub and caches them locally. Subsequent constructions are offline.
-    ///
-    /// When the `"fastembed"` feature is disabled this always returns an
-    /// error so callers can decide whether to fall back to a fake at startup.
-    #[allow(unused_variables)]
     pub fn new(model: impl Into<String>) -> eyre::Result<Self> {
         let model_str = model.into();
-        #[cfg(feature = "fastembed")]
-        {
-            let init_options = fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
-                .with_show_download_progress(false);
-            let inner = fastembed::TextEmbedding::try_new(init_options)
-                .map_err(|e| eyre::eyre!("initialising fastembed TextEmbedding: {e}"))?;
-            return Ok(Self { model: model_str, inner: std::sync::Mutex::new(inner) });
-        }
-        #[cfg(not(feature = "fastembed"))]
-        Err(eyre::eyre!(
-            "FastembedEmbedder requires the 'fastembed' Cargo feature; \
-             use FakeEmbedder in secondary slot during tests"
-        ))
+        let init_options = fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
+            .with_show_download_progress(false);
+        let inner = fastembed::TextEmbedding::try_new(init_options)
+            .map_err(|e| eyre::eyre!("initialising fastembed TextEmbedding: {e}"))?;
+        Ok(Self { model: model_str, inner: std::sync::Mutex::new(inner) })
     }
 }
 
@@ -462,29 +431,17 @@ impl Embedder for FastembedEmbedder {
         &'a self,
         texts: &'a [String],
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<Vec<f32>>>> + Send + 'a>> {
-        #[cfg(feature = "fastembed")]
-        {
-            // fastembed::TextEmbedding::embed is synchronous (ONNX runtime).
-            // We lock the Mutex to get `&mut TextEmbedding` from `&self`, then
-            // run the embedding inline. The lock is held only for the duration
-            // of the synchronous embed call, not across an await point.
-            let result = self.inner.lock()
-                .map_err(|_| eyre::eyre!("fastembed inner mutex poisoned"))
-                .and_then(|mut guard| {
-                    guard.embed(texts.iter().map(String::as_str).collect::<Vec<_>>(), None)
-                        .map_err(|e| eyre::eyre!("fastembed embed: {e}"))
-                });
-            return Box::pin(async move { result });
-        }
-        #[cfg(not(feature = "fastembed"))]
-        {
-            let _ = texts; // parameter used only with the fastembed feature
-            Box::pin(async move {
-                Err(eyre::eyre!(
-                    "FastembedEmbedder requires the 'fastembed' Cargo feature"
-                ))
-            })
-        }
+        // fastembed::TextEmbedding::embed is synchronous (ONNX runtime).
+        // We lock the Mutex to get `&mut TextEmbedding` from `&self`, then
+        // run the embedding inline. The lock is held only for the duration
+        // of the synchronous embed call, not across an await point.
+        let result = self.inner.lock()
+            .map_err(|_| eyre::eyre!("fastembed inner mutex poisoned"))
+            .and_then(|mut guard| {
+                guard.embed(texts.iter().map(String::as_str).collect::<Vec<_>>(), None)
+                    .map_err(|e| eyre::eyre!("fastembed embed: {e}"))
+            });
+        Box::pin(async move { result })
     }
 
     fn model_id(&self) -> String {
@@ -926,19 +883,18 @@ mod embedding_tests {
         assert!(!r.is_gemini_pending());
     }
 
-    // ---- FastembedEmbedder (feature-gated) --------------------------------
+    // ---- FastembedEmbedder ------------------------------------------------
     //
-    // These tests require the 'fastembed' feature AND a network connection
-    // on first run (to download the BGE-small-en-v1.5 model from Hugging Face
-    // Hub into the local cache). After the first download the model is cached
-    // on disk and subsequent runs are offline.
+    // These tests require a network connection on first run (to download the
+    // BGE-small-en-v1.5 model from Hugging Face Hub into the local cache).
+    // After the first download the model is cached on disk and subsequent
+    // runs are offline.
     //
     // Run with:
-    //   cargo test --features fastembed -- --include-ignored fastembed
+    //   cargo test -- --include-ignored fastembed
     //
     // The tests are `#[ignore]` so they don't block CI (which has no network
-    // access or model cache). They remain fully compilable at all times when
-    // the 'fastembed' feature is enabled.
+    // access or model cache). They compile and run normally via --ignored.
 
     /// BGE-small-en-v1.5 produces 384-dimensional vectors.
     const BGE_SMALL_DIM: usize = 384;
@@ -949,7 +905,6 @@ mod embedding_tests {
     ///
     /// # Why ignored
     /// Requires downloading ~130 MB ONNX model from Hugging Face on first run.
-    #[cfg(feature = "fastembed")]
     #[tokio::test]
     #[ignore = "requires fastembed model download (~130 MB) on first run"]
     async fn fastembed_embedder_constructs_and_embeds() {
@@ -979,7 +934,6 @@ mod embedding_tests {
     ///
     /// # Why ignored
     /// Requires downloading ~130 MB ONNX model from Hugging Face on first run.
-    #[cfg(feature = "fastembed")]
     #[tokio::test]
     #[ignore = "requires fastembed model download (~130 MB) on first run"]
     async fn fastembed_embedder_is_deterministic() {
@@ -993,31 +947,12 @@ mod embedding_tests {
         assert_eq!(v1, v2, "fastembed must produce identical vectors for the same input");
     }
 
-    /// Verify that `FastembedEmbedder::new` returns an error when the feature
-    /// is DISABLED (the stub path). This test runs in the default (no-feature)
-    /// build and confirms the runtime guard is in place.
-    #[cfg(not(feature = "fastembed"))]
-    #[test]
-    fn fastembed_embedder_new_errors_without_feature() {
-        let result = FastembedEmbedder::new(FastembedEmbedder::DEFAULT_MODEL);
-        assert!(
-            result.is_err(),
-            "FastembedEmbedder::new must return Err when the 'fastembed' feature is off"
-        );
-        let msg = result.err().unwrap().to_string();
-        assert!(
-            msg.contains("fastembed"),
-            "error message should mention the 'fastembed' feature, got: {msg}"
-        );
-    }
-
     /// DualEmbedder with a `FastembedEmbedder` in the secondary slot works
     /// correctly: both primary and secondary vectors are produced, the model_ids
     /// are correctly reported, and the vectors are distinct (different spaces).
     ///
     /// # Why ignored
     /// Requires downloading ~130 MB ONNX model from Hugging Face on first run.
-    #[cfg(feature = "fastembed")]
     #[tokio::test]
     #[ignore = "requires fastembed model download (~130 MB) on first run"]
     async fn dual_embedder_with_fastembed_secondary() {

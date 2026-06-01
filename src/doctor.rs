@@ -443,10 +443,9 @@ pub fn install_suggestions(name: &str, os: Os) -> Vec<String> {
                 "  to the local fastembed secondary (bge-small-en-v1.5) for queries and linking.".into(),
                 "  Gemini vectors are backfilled automatically once the key file exists.".into(),
                 "Opt out of enrichment entirely: THOUGHTS_ENRICH=0".into(),
-                "NOTE: local (secondary) embeddings + persistent index require building with:".into(),
-                "  cargo build --features fastembed   # local model (downloads ONNX on first run)".into(),
-                "  cargo build --features lancedb     # persistent Lance vector store".into(),
-                "  (lancedb needs the protobuf compiler: apt install protobuf-compiler / brew install protobuf)".into(),
+                "NOTE: building this project requires the protobuf compiler:".into(),
+                "  apt install protobuf-compiler   # Debian/Ubuntu".into(),
+                "  brew install protobuf           # macOS".into(),
             ]
         },
         "gdrive-mcp" => {
@@ -659,12 +658,12 @@ mod tests {
     }
 
     #[test]
-    fn gemini_key_suggestions_mention_lancedb_feature() {
+    fn gemini_key_suggestions_mention_protoc() {
         let suggestions = install_suggestions("gemini-key", Os::Macos);
         let all = suggestions.join(" ");
         assert!(
-            all.contains("lancedb"),
-            "expected --features lancedb mention in gemini-key suggestions: {all}"
+            all.contains("protobuf"),
+            "expected protobuf compiler note in gemini-key suggestions: {all}"
         );
     }
 

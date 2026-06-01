@@ -30,29 +30,11 @@ gray_matter = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "process", "signal", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rmcp = { version = "0.8", features = ["client", "transport-child-process"] }
-fastembed = { version = "5.15.0", default-features = false, features = ["hf-hub-native-tls", "ort-download-binaries-native-tls"], optional = true }
-lancedb = { version = "0.30.0", optional = true }
-arrow-array = { version = "58", optional = true }
-arrow-schema = { version = "58", optional = true }
-futures = { version = "0.3", optional = true }
-
-[features]
-# Heavy native deps that require compilation of C/C++ extensions.
-# All are OFF by default so `cargo build` / `cargo test` stay green in the
-# sandbox without any native toolchain beyond the Rust toolchain.
-#
-# fastembed: enables the local BGE model via the `fastembed` crate, filling
-#            the secondary/always-on role in the dual-space embedding design.
-#            In production, build with `--features fastembed` and construct
-#            a `FastembedEmbedder` in the secondary slot of `DualEmbedder`.
-#            Without this feature, `FastembedEmbedder::new()` returns an error
-#            at runtime; tests use `FakeEmbedder` in the secondary slot instead.
-#
-# lancedb: enables the persistent LanceDB-backed IndexStore. Requires native
-#          arrow/lance compilation (heavy). Production daemon uses this;
-#          tests and the default build use InMemoryIndex instead.
-fastembed = ["dep:fastembed"]
-lancedb = ["dep:lancedb", "dep:arrow-array", "dep:arrow-schema", "dep:futures"]
+fastembed = { version = "5.15.0", default-features = false, features = ["hf-hub-native-tls", "ort-download-binaries-native-tls"] }
+lancedb = "0.30.0"
+arrow-array = "58"
+arrow-schema = "58"
+futures = "0.3"
 
 [dev-dependencies]
 tempfile = "3"

@@ -12,7 +12,7 @@ use thoughts::{
 use thoughts::extraction::{AtomExtractor, PROMPT_VERSION, enrich_enabled};
 use thoughts::embedding::DualEmbedder;
 use thoughts::index::IndexStore;
-#[cfg(any(test, not(feature = "lancedb")))]
+#[cfg(test)]
 use thoughts::index::InMemoryIndex;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -182,34 +182,24 @@ async fn main() -> Result<()> {
 
     // Dual embedder: primary = Gemini (reads key from $THOUGHTS_DIR/.gemini-key
     // at embed time; missing key defers vectors to gemini-pending backfill).
-    // Secondary = real local fastembed BGE when built with `--features fastembed`,
-    // else a deterministic fake that keeps the daemon runnable offline.
-    #[cfg(feature = "fastembed")]
-    let secondary: Box<dyn thoughts::embedding::Embedder> = Box::new(
-        thoughts::embedding::FastembedEmbedder::new(
-            thoughts::embedding::FastembedEmbedder::DEFAULT_MODEL,
-        )
-        .context("initialising local fastembed embedder")?,
-    );
-    #[cfg(not(feature = "fastembed"))]
-    let secondary: Box<dyn thoughts::embedding::Embedder> = Box::new(
-        thoughts::embedding::FakeEmbedder::new(0xcafe_babe, "bge-small-en-v1.5-fake", 384),
-    );
+    // Secondary = local fastembed BGE model (downloads ONNX weights on first run,
+    // then cached offline).
     let embedder = std::sync::Arc::new(DualEmbedder {
         primary: Box::new(thoughts::embedding::GeminiEmbedder::default()),
-        secondary,
+        secondary: Box::new(
+            thoughts::embedding::FastembedEmbedder::new(
+                thoughts::embedding::FastembedEmbedder::DEFAULT_MODEL,
+            )
+            .context("initialising local fastembed embedder")?,
+        ),
     });
 
-    // Persistent LanceDB index when built with `--features lancedb`, else an
-    // in-memory index (rebuilt per run; correct for the default/dev build
-    // since the index is a derived, rebuildable cache).
-    #[cfg(feature = "lancedb")]
+    // Persistent LanceDB index: stores the dual-space vector index and
+    // link-graph edges on disk (a derived, rebuildable cache).
     let index: std::sync::Arc<dyn IndexStore> = std::sync::Arc::new(
         thoughts::index::LanceDbIndex::open(thoughts::index_dir(&thoughts::thoughts_dir()))
             .context("opening LanceDB index")?,
     );
-    #[cfg(not(feature = "lancedb"))]
-    let index: std::sync::Arc<dyn IndexStore> = std::sync::Arc::new(InMemoryIndex::new());
 
     let ctx = Ctx {
         client,

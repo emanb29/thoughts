@@ -844,16 +844,6 @@ mod extraction_tests {
         }
     }
 
-    // ---- PROMPT_VERSION is present ----------------------------------------
-    // Design decision: PROMPT_VERSION is a const that appears in both the
-    // system prompt and each produced atom's prompt_version field so rebuilds
-    // are auditable.
-
-    #[test]
-    fn prompt_version_const_is_non_empty() {
-        assert!(!PROMPT_VERSION.is_empty());
-    }
-
     #[test]
     fn system_prompt_embeds_prompt_version() {
         let sp = system_prompt();

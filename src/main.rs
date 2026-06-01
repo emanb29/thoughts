@@ -533,9 +533,10 @@ fn auth_all() -> Result<()> {
 ///
 /// # Honesty note
 /// The key's restriction status cannot be verified server-side from the key
-/// value alone. Enforcement here is: guided steps + mandatory "yes" confirmation
-/// + functional validation (proves the key works, not that it's restricted).
-/// We document this honestly rather than pretending we can detect it.
+/// value alone. Enforcement here is guided steps, a mandatory "yes"
+/// confirmation, and functional validation (proves the key works, not that
+/// it's restricted). We document this honestly rather than pretending we can
+/// detect it.
 fn gemini_auth_interactive(key_path: &std::path::Path) -> eyre::Result<()> {
     use std::io::{BufRead, Write};
 

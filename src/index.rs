@@ -7,7 +7,7 @@
 //
 //   IndexStore trait       -- upsert nodes/edges, knn query, list pending
 //   InMemoryIndex          -- pure, no I/O; used in all tests
-//   LanceDbIndex           -- FEATURE-GATED behind off-by-default "lancedb"
+//   LanceDbIndex           -- persistent LanceDB-backed store (always compiled in)
 //
 // And the PURE linking core:
 //   link_node()            -- HNSW-style bounded diversity-pruned out-degree
@@ -223,6 +223,7 @@ pub trait IndexStore: Send + Sync {
     /// Returns up to `k` (id, similarity) pairs for nodes in `space`, sorted
     /// by descending similarity, excluding `exclude_id` (the query node
     /// itself). Only nodes with a vector in `space` are considered.
+    #[allow(clippy::type_complexity)] // boxed future is required for a dyn-compatible async trait
     fn knn<'a>(
         &'a self,
         query: &'a [f32],
@@ -442,14 +443,9 @@ impl IndexStore for InMemoryIndex {
 ///
 /// Persists the dual-space vector index and link-graph edges in a LanceDB
 /// dataset directory. Both tables are lazily created on first write.
-///
-/// **Requires the `"lancedb"` Cargo feature.** Without it,
-/// [`LanceDbIndex::open`] returns an error at runtime. All tests and the
-/// default build use [`InMemoryIndex`] instead.
 #[derive(Debug)]
 pub struct LanceDbIndex {
     /// Path to the LanceDB dataset directory.
-    #[cfg_attr(not(feature = "lancedb"), allow(dead_code))]
     dir: std::path::PathBuf,
 }
 
@@ -459,40 +455,24 @@ impl LanceDbIndex {
     /// This is a sync constructor — it only creates the directory on disk.
     /// The actual LanceDB connection is opened per-call inside each async
     /// method (cheap: LanceDB connect just opens the directory handle).
-    ///
-    /// Returns an error when the `"lancedb"` feature is disabled; callers
-    /// should use [`InMemoryIndex`] in that case.
-    #[allow(unused_variables)]
     pub fn open(dir: impl Into<std::path::PathBuf>) -> eyre::Result<Self> {
-        #[cfg(feature = "lancedb")]
-        {
-            let dir = dir.into();
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| eyre::eyre!("creating lancedb dir: {e}"))?;
-            Ok(Self { dir })
-        }
-        #[cfg(not(feature = "lancedb"))]
-        Err(eyre::eyre!(
-            "LanceDbIndex requires the 'lancedb' Cargo feature; \
-             rebuild with `--features lancedb` or use InMemoryIndex in tests"
-        ))
+        let dir = dir.into();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| eyre::eyre!("creating lancedb dir: {e}"))?;
+        Ok(Self { dir })
     }
 }
 
 // ---------------------------------------------------------------------------
-// Feature-gated helpers (only compiled with "lancedb")
+// LanceDB implementation helpers
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "lancedb")]
 mod lance_impl {
     //! Internal helpers for the LanceDB implementation.
-    //!
-    //! Separated into a submodule to keep the `#[cfg]` gates contained.
 
     use std::sync::Arc;
     use arrow_array::{
-        Array, BooleanArray, Float32Array, RecordBatch, RecordBatchIterator,
-        RecordBatchReader, StringArray,
+        Array, BooleanArray, Float32Array, RecordBatch, StringArray,
     };
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt as _;
@@ -813,28 +793,20 @@ impl IndexStore for LanceDbIndex {
         node: IndexNode,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            #[cfg(feature = "lancedb")]
-            {
-                use lance_impl::*;
-                use arrow_array::{RecordBatchIterator, RecordBatchReader};
-                let db     = connect(&self.dir).await?;
-                let tbl    = open_or_create_nodes(&db).await?;
-                let schema = nodes_schema();
-                let batch  = node_to_batch(&node, &schema);
-                let reader: Box<dyn RecordBatchReader + Send> =
-                    Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
-                let mut mi = tbl.merge_insert(&["id"]);
-                mi.when_matched_update_all(None)
-                  .when_not_matched_insert_all();
-                mi.execute(reader).await
-                    .map_err(|e| eyre::eyre!("upsert_node merge_insert: {e}"))?;
-                Ok(())
-            }
-            #[cfg(not(feature = "lancedb"))]
-            {
-                let _ = node;
-                Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
-            }
+            use lance_impl::*;
+            use arrow_array::{RecordBatchIterator, RecordBatchReader};
+            let db     = connect(&self.dir).await?;
+            let tbl    = open_or_create_nodes(&db).await?;
+            let schema = nodes_schema();
+            let batch  = node_to_batch(&node, &schema);
+            let reader: Box<dyn RecordBatchReader + Send> =
+                Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+            let mut mi = tbl.merge_insert(&["id"]);
+            mi.when_matched_update_all(None)
+              .when_not_matched_insert_all();
+            mi.execute(reader).await
+                .map_err(|e| eyre::eyre!("upsert_node merge_insert: {e}"))?;
+            Ok(())
         })
     }
 
@@ -843,31 +815,23 @@ impl IndexStore for LanceDbIndex {
         id: &'a str,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Option<IndexNode>>> + Send + 'a>> {
         Box::pin(async move {
-            #[cfg(feature = "lancedb")]
-            {
-                use lance_impl::*;
-                use lancedb::query::{ExecutableQuery, QueryBase};
-                use futures::TryStreamExt as _;
+            use lance_impl::*;
+            use lancedb::query::{ExecutableQuery, QueryBase};
+            use futures::TryStreamExt as _;
 
-                let db  = connect(&self.dir).await?;
-                let tbl = open_or_create_nodes(&db).await?;
-                let safe_id = id.replace('\'', "\\'");
-                let stream = tbl
-                    .query()
-                    .only_if(format!("id = '{safe_id}'"))
-                    .execute()
-                    .await
-                    .map_err(|e| eyre::eyre!("get_node query: {e}"))?;
-                let batches: Vec<_> = stream.try_collect().await
-                    .map_err(|e| eyre::eyre!("get_node collect: {e}"))?;
-                let mut nodes = batch_to_nodes(batches)?;
-                Ok(nodes.pop())
-            }
-            #[cfg(not(feature = "lancedb"))]
-            {
-                let _ = id;
-                Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
-            }
+            let db  = connect(&self.dir).await?;
+            let tbl = open_or_create_nodes(&db).await?;
+            let safe_id = id.replace('\'', "\\'");
+            let stream = tbl
+                .query()
+                .only_if(format!("id = '{safe_id}'"))
+                .execute()
+                .await
+                .map_err(|e| eyre::eyre!("get_node query: {e}"))?;
+            let batches: Vec<_> = stream.try_collect().await
+                .map_err(|e| eyre::eyre!("get_node collect: {e}"))?;
+            let mut nodes = batch_to_nodes(batches)?;
+            Ok(nodes.pop())
         })
     }
 
@@ -875,17 +839,12 @@ impl IndexStore for LanceDbIndex {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<String>>> + Send + 'a>> {
         Box::pin(async move {
-            #[cfg(feature = "lancedb")]
-            {
-                use lance_impl::*;
-                let db  = connect(&self.dir).await?;
-                let tbl = open_or_create_nodes(&db).await?;
-                let batches = scan_pending(&tbl).await?;
-                let nodes   = batch_to_nodes(batches)?;
-                Ok(nodes.into_iter().map(|n| n.id).collect())
-            }
-            #[cfg(not(feature = "lancedb"))]
-            Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            use lance_impl::*;
+            let db  = connect(&self.dir).await?;
+            let tbl = open_or_create_nodes(&db).await?;
+            let batches = scan_pending(&tbl).await?;
+            let nodes   = batch_to_nodes(batches)?;
+            Ok(nodes.into_iter().map(|n| n.id).collect())
         })
     }
 
@@ -894,32 +853,24 @@ impl IndexStore for LanceDbIndex {
         edges: Vec<Edge>,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            #[cfg(feature = "lancedb")]
-            {
-                use lance_impl::*;
-                use arrow_array::{RecordBatchIterator, RecordBatchReader};
-                if edges.is_empty() {
-                    return Ok(());
-                }
-                let db     = connect(&self.dir).await?;
-                let tbl    = open_or_create_edges(&db).await?;
-                let schema = edges_schema();
-                let batch  = edges_to_batch(&edges, &schema);
-                let reader: Box<dyn RecordBatchReader + Send> =
-                    Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
-                // Upsert on (from_id, to_id, space) composite key.
-                let mut mi = tbl.merge_insert(&["from_id", "to_id", "space"]);
-                mi.when_matched_update_all(None)
-                  .when_not_matched_insert_all();
-                mi.execute(reader).await
-                    .map_err(|e| eyre::eyre!("upsert_edges merge_insert: {e}"))?;
-                Ok(())
+            use lance_impl::*;
+            use arrow_array::{RecordBatchIterator, RecordBatchReader};
+            if edges.is_empty() {
+                return Ok(());
             }
-            #[cfg(not(feature = "lancedb"))]
-            {
-                let _ = edges;
-                Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
-            }
+            let db     = connect(&self.dir).await?;
+            let tbl    = open_or_create_edges(&db).await?;
+            let schema = edges_schema();
+            let batch  = edges_to_batch(&edges, &schema);
+            let reader: Box<dyn RecordBatchReader + Send> =
+                Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+            // Upsert on (from_id, to_id, space) composite key.
+            let mut mi = tbl.merge_insert(&["from_id", "to_id", "space"]);
+            mi.when_matched_update_all(None)
+              .when_not_matched_insert_all();
+            mi.execute(reader).await
+                .map_err(|e| eyre::eyre!("upsert_edges merge_insert: {e}"))?;
+            Ok(())
         })
     }
 
@@ -929,19 +880,11 @@ impl IndexStore for LanceDbIndex {
         space: EmbeddingSpace,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<Edge>>> + Send + 'a>> {
         Box::pin(async move {
-            #[cfg(feature = "lancedb")]
-            {
-                use lance_impl::*;
-                let db      = connect(&self.dir).await?;
-                let tbl     = open_or_create_edges(&db).await?;
-                let batches = scan_edges_from(&tbl, node_id, space).await?;
-                batch_to_edges(batches)
-            }
-            #[cfg(not(feature = "lancedb"))]
-            {
-                let _ = (node_id, space);
-                Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
-            }
+            use lance_impl::*;
+            let db      = connect(&self.dir).await?;
+            let tbl     = open_or_create_edges(&db).await?;
+            let batches = scan_edges_from(&tbl, node_id, space).await?;
+            batch_to_edges(batches)
         })
     }
 
@@ -953,35 +896,27 @@ impl IndexStore for LanceDbIndex {
         exclude_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<(String, f32)>>> + Send + 'a>> {
         Box::pin(async move {
-            #[cfg(feature = "lancedb")]
-            {
-                use lance_impl::*;
-                let db      = connect(&self.dir).await?;
-                let tbl     = open_or_create_nodes(&db).await?;
-                let batches = scan_all(&tbl).await?;
-                let nodes   = batch_to_nodes(batches)?;
+            use lance_impl::*;
+            let db      = connect(&self.dir).await?;
+            let tbl     = open_or_create_nodes(&db).await?;
+            let batches = scan_all(&tbl).await?;
+            let nodes   = batch_to_nodes(batches)?;
 
-                // Brute-force cosine — correct at personal scale (<10k nodes).
-                let mut scored: Vec<(String, f32)> = nodes
-                    .iter()
-                    .filter(|n| n.id != exclude_id)
-                    .filter_map(|n| {
-                        n.vec_for_space(space).map(|v| {
-                            (n.id.clone(), cosine_similarity(query, v))
-                        })
+            // Brute-force cosine — correct at personal scale (<10k nodes).
+            let mut scored: Vec<(String, f32)> = nodes
+                .iter()
+                .filter(|n| n.id != exclude_id)
+                .filter_map(|n| {
+                    n.vec_for_space(space).map(|v| {
+                        (n.id.clone(), cosine_similarity(query, v))
                     })
-                    .collect();
-                scored.sort_by(|a, b| {
-                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                });
-                scored.truncate(k);
-                Ok(scored)
-            }
-            #[cfg(not(feature = "lancedb"))]
-            {
-                let _ = (query, space, k, exclude_id);
-                Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
-            }
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            scored.truncate(k);
+            Ok(scored)
         })
     }
 
@@ -989,16 +924,11 @@ impl IndexStore for LanceDbIndex {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<Vec<IndexNode>>> + Send + 'a>> {
         Box::pin(async move {
-            #[cfg(feature = "lancedb")]
-            {
-                use lance_impl::*;
-                let db      = connect(&self.dir).await?;
-                let tbl     = open_or_create_nodes(&db).await?;
-                let batches = scan_all(&tbl).await?;
-                batch_to_nodes(batches)
-            }
-            #[cfg(not(feature = "lancedb"))]
-            Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            use lance_impl::*;
+            let db      = connect(&self.dir).await?;
+            let tbl     = open_or_create_nodes(&db).await?;
+            let batches = scan_all(&tbl).await?;
+            batch_to_nodes(batches)
         })
     }
 
@@ -1006,27 +936,22 @@ impl IndexStore for LanceDbIndex {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            #[cfg(feature = "lancedb")]
-            {
-                use lance_impl::*;
-                let db  = connect(&self.dir).await?;
-                let tbl = open_or_create_edges(&db).await?;
-                // Delete all rows unconditionally.
-                tbl.delete("true").await
-                    .map_err(|e| eyre::eyre!("clear_all_edges delete: {e}"))?;
-                Ok(())
-            }
-            #[cfg(not(feature = "lancedb"))]
-            Err(eyre::eyre!("LanceDbIndex requires the 'lancedb' Cargo feature"))
+            use lance_impl::*;
+            let db  = connect(&self.dir).await?;
+            let tbl = open_or_create_edges(&db).await?;
+            // Delete all rows unconditionally.
+            tbl.delete("true").await
+                .map_err(|e| eyre::eyre!("clear_all_edges delete: {e}"))?;
+            Ok(())
         })
     }
 }
 
 // ---------------------------------------------------------------------------
-// Feature-gated integration tests for LanceDbIndex
+// Integration tests for LanceDbIndex
 // ---------------------------------------------------------------------------
 
-#[cfg(all(test, feature = "lancedb"))]
+#[cfg(test)]
 mod lancedb_tests {
     use super::*;
     use crate::embedding::EmbeddingSpace;
@@ -1906,7 +1831,10 @@ mod index_tests {
 
     #[test]
     fn tier_config_atom_has_higher_m_than_molecule() {
-        assert!(
+        // Compile-time invariant: the atom tier links more densely than the
+        // (more abstract) molecule tier. A `const` assert is checked at build
+        // time and avoids clippy's assertions-on-constants lint.
+        const _: () = assert!(
             TierConfig::ATOM.max_out_degree > TierConfig::MOLECULE.max_out_degree,
             "atom tier must have higher M than molecule tier"
         );
@@ -2624,18 +2552,4 @@ mod index_tests {
         assert_eq!(atoms, 1, "only the valid atom should be indexed; sentinel skipped");
     }
 
-    // ---- LanceDbIndex: no-feature error path (always runs in default build) --
-
-    #[test]
-    #[cfg(not(feature = "lancedb"))]
-    fn lancedb_open_errors_without_feature() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let result = LanceDbIndex::open(dir.path());
-        assert!(result.is_err(), "LanceDbIndex::open must fail when the 'lancedb' feature is disabled");
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("lancedb"),
-            "error message must mention the 'lancedb' feature, got: {msg}"
-        );
-    }
 }
