@@ -628,15 +628,17 @@ pub fn should_save_key(validates: bool, restriction_confirmed: bool) -> bool {
 
 /// Validate a Gemini API key with a live embedding request.
 ///
-/// Sends a minimal `batchEmbedContents` request against the configured
-/// embedding model. Returns `Ok(())` on HTTP 200 with a parseable body, or
+/// Sends a minimal `embedContent` request against the configured embedding
+/// model (see `GeminiEmbedder` for the wire protocol). Returns `Ok(())` on
+/// HTTP 200 with a parseable body, or
 /// `Err(reason)` carrying the real HTTP status + body snippet (or network
 /// error) so failures are diagnosable. Proves the key is functional for that
 /// model — NOT that it is restricted (the API doesn't expose that).
 fn validate_gemini_key_live(key: &str) -> Result<(), String> {
-    use thoughts::embedding::{build_gemini_request, parse_gemini_response};
+    use thoughts::embedding::{GeminiEmbedder, build_gemini_request, parse_gemini_response};
 
-    let model = "gemini-embedding-2";
+    // Single source of truth — same model id GeminiEmbedder uses.
+    let model = GeminiEmbedder::MODEL;
     let body = build_gemini_request(model, "ping");
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent"

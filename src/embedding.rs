@@ -246,34 +246,58 @@ pub fn fake_embed_text(text: &str, seed: u64, dim: usize) -> Vec<f32> {
 
 /// The primary embedder: calls the Google AI Studio Embeddings API.
 ///
-/// Model: `gemini-embedding-2` (free-tier accessible, state-of-the-art as of
-/// May 2026). Reads the API key lazily at embed time from
-/// `$THOUGHTS_DIR/.gemini-key` via [`thoughts::read_gemini_key`]. The key is
-/// NOT read at construction time so the daemon can start without one — a
-/// missing key yields an error on first embed, marking nodes gemini-pending
-/// for later backfill once the key is written by `t auth-all`.
+/// ## Wire protocol
 ///
-/// Only the pure request/response functions are unit-tested; the live
+/// Pinned by tests (`build_gemini_request_shape`,
+/// `parse_gemini_response_extracts_vector`, `endpoint_url_uses_embed_content`) —
+/// change the format and those fail, so this doc can't silently drift:
+///
+/// - **Model**: [`GeminiEmbedder::MODEL`] (`gemini-embedding-2`, the multimodal
+///   GA model). Single source of truth — never hardcode the id elsewhere.
+/// - **Method**: `embedContent` (singular). The multimodal model REJECTS
+///   `batchEmbedContents` (400), so we embed one text per request.
+/// - **URL**: `{BASE_URL}/<model>:embedContent` =
+///   `https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:embedContent`
+/// - **Auth**: `x-goog-api-key: <key>` header (NOT a `?key=` query param).
+/// - **Request body**: flat
+///   `{"model":"models/<model>","content":{"parts":[{"text":<t>}]}}`
+///   — built by [`build_gemini_request`].
+/// - **Response body**: `{"embedding":{"values":[f32, ...]}}`
+///   — parsed by [`parse_gemini_response`].
+/// - **Docs**: <https://ai.google.dev/gemini-api/docs/embeddings>
+///
+/// The API key is read lazily at embed time from `$THOUGHTS_DIR/.gemini-key`
+/// via [`thoughts::read_gemini_key`] (set by `t auth-all`) — NOT at
+/// construction, so the daemon starts without one; a missing key errors on
+/// first embed, marking the node gemini-pending for later backfill.
+///
+/// Only the pure request/response/URL helpers are unit-tested; the live
 /// `embed()` implementation requires network access.
 pub struct GeminiEmbedder {
-    /// Model name to send in the API request. Defaults to `"gemini-embedding-2"`.
+    /// Model name to send in the API request. Defaults to [`GeminiEmbedder::MODEL`].
     pub model: String,
 }
 
 impl Default for GeminiEmbedder {
     fn default() -> Self {
         Self {
-            model: "gemini-embedding-2".into(),
+            model: Self::MODEL.into(),
         }
     }
 }
 
 impl GeminiEmbedder {
+    /// The Gemini embedding model id — the SINGLE SOURCE OF TRUTH. Reference
+    /// this from every call site (CLI/daemon wiring, key validation) so the id
+    /// can't drift. Changing the model is a `t rebuild` (model change =
+    /// rebuild, not migration).
+    pub const MODEL: &'static str = "gemini-embedding-2";
+
     /// The API endpoint base for Google AI Studio.
     const BASE_URL: &'static str =
         "https://generativelanguage.googleapis.com/v1beta/models";
 
-    /// Build the full endpoint URL for the current model.
+    /// Build the full endpoint URL for the current model (`:embedContent`).
     fn endpoint_url(&self) -> String {
         format!("{}/{}:embedContent", Self::BASE_URL, self.model)
     }
@@ -343,16 +367,11 @@ pub fn build_gemini_request(model: &str, text: &str) -> serde_json::Value {
     })
 }
 
-/// Parse a successful `batchEmbedContents` response body into float vectors.
+/// Parse a successful `embedContent` response body into a float vector.
 ///
 /// Expected shape:
 /// ```json
-/// {
-///   "embeddings": [
-///     { "values": [0.1, 0.2, ...] },
-///     ...
-///   ]
-/// }
+/// { "embedding": { "values": [0.1, 0.2, ...] } }
 /// ```
 ///
 /// Pure — no network — so it is unit-testable on sample bytes.
@@ -803,6 +822,18 @@ mod embedding_tests {
         // Flat embedContent body: content.parts[0].text (no `requests` wrapper).
         assert!(body.get("requests").is_none(), "embedContent body must NOT wrap in `requests`");
         assert_eq!(body["content"]["parts"][0]["text"], "hello");
+    }
+
+    #[test]
+    fn endpoint_url_uses_embed_content() {
+        // Pins the wire protocol's method + model (see GeminiEmbedder docs):
+        // singular `embedContent`, never the batch method the multimodal model
+        // rejects, with the single-source-of-truth model id in the path.
+        let url = GeminiEmbedder::default().endpoint_url();
+        assert!(url.starts_with("https://generativelanguage.googleapis.com/v1beta/models/"));
+        assert!(url.ends_with(":embedContent"), "must use embedContent, got: {url}");
+        assert!(url.contains(GeminiEmbedder::MODEL), "url must carry the MODEL id: {url}");
+        assert!(!url.contains("batchEmbedContents"), "must NOT use the batch method: {url}");
     }
 
     #[test]
