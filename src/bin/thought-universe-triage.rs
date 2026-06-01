@@ -11,7 +11,9 @@ use thoughts::{
 };
 use thoughts::extraction::{AtomExtractor, PROMPT_VERSION, enrich_enabled};
 use thoughts::embedding::DualEmbedder;
-use thoughts::index::{IndexStore, InMemoryIndex};
+use thoughts::index::IndexStore;
+#[cfg(any(test, not(feature = "lancedb")))]
+use thoughts::index::InMemoryIndex;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::time::{MissedTickBehavior, interval};
@@ -178,22 +180,35 @@ async fn main() -> Result<()> {
     let extractor: std::sync::Arc<dyn AtomExtractor> =
         std::sync::Arc::new(thoughts::extraction::ClaudeCliExtractor::default());
 
-    // Dual embedder: primary = Gemini, secondary = FakeEmbedder (until the
-    // 'fastembed' feature is enabled; FakeEmbedder is stable and sufficient
-    // for offline secondary-space coverage). FakeEmbedder with a fixed seed
-    // produces deterministic, reproducible secondary vectors in production.
+    // Dual embedder: primary = Gemini (needs GEMINI_API_KEY; otherwise its
+    // vectors are deferred + backfilled). Secondary = real local fastembed
+    // BGE when built with `--features fastembed`, else a deterministic fake
+    // that keeps the daemon runnable offline / without the native model.
+    #[cfg(feature = "fastembed")]
+    let secondary: Box<dyn thoughts::embedding::Embedder> = Box::new(
+        thoughts::embedding::FastembedEmbedder::new(
+            thoughts::embedding::FastembedEmbedder::DEFAULT_MODEL,
+        )
+        .context("initialising local fastembed embedder")?,
+    );
+    #[cfg(not(feature = "fastembed"))]
+    let secondary: Box<dyn thoughts::embedding::Embedder> = Box::new(
+        thoughts::embedding::FakeEmbedder::new(0xcafe_babe, "bge-small-en-v1.5-fake", 384),
+    );
     let embedder = std::sync::Arc::new(DualEmbedder {
         primary: Box::new(thoughts::embedding::GeminiEmbedder::default()),
-        secondary: Box::new(thoughts::embedding::FakeEmbedder::new(
-            0xcafe_babe,
-            "bge-small-en-v1.5-fake",
-            384, // standard BGE-small dimension
-        )),
+        secondary,
     });
 
-    // InMemoryIndex for this run; in a future milestone this will be replaced
-    // by LanceDbIndex (feature-gated). The index is rebuilt per-run (it is a
-    // derived, rebuildable cache), so in-process in-memory is correct for now.
+    // Persistent LanceDB index when built with `--features lancedb`, else an
+    // in-memory index (rebuilt per run; correct for the default/dev build
+    // since the index is a derived, rebuildable cache).
+    #[cfg(feature = "lancedb")]
+    let index: std::sync::Arc<dyn IndexStore> = std::sync::Arc::new(
+        thoughts::index::LanceDbIndex::open(thoughts::index_dir(&thoughts::thoughts_dir()))
+            .context("opening LanceDB index")?,
+    );
+    #[cfg(not(feature = "lancedb"))]
     let index: std::sync::Arc<dyn IndexStore> = std::sync::Arc::new(InMemoryIndex::new());
 
     let ctx = Ctx {
