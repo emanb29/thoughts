@@ -45,26 +45,29 @@ contrast.
 **Paper notebook** (what this replaces). Instant capture, no retrieval. No
 search, no links, you reread it to find anything.
 
-**Obsidian / Logseq.** Local markdown, full editor, manual `[[links]]`. You
-do the linking. This has no editor and generates the links.
+**[Obsidian](https://obsidian.md) / [Logseq](https://logseq.com).** Local
+markdown, full editor, manual `[[links]]`. You do the linking. This has no
+editor and generates the links.
 
-**Obsidian + Smart Connections.** Closest equivalent. The plugin embeds notes
-and surfaces related ones automatically. It links whole notes; this links the
-individual claims inside them. It runs in-app; this runs headless.
+**Obsidian + [Smart Connections](https://github.com/brianpetro/obsidian-smart-connections).**
+Closest equivalent. The plugin embeds notes and surfaces related ones
+automatically. It links whole notes; this links the individual claims inside
+them. It runs in-app; this runs headless.
 
-**Mem / Napkin / Reflect.** Same auto-linking, hosted, with mobile and chat.
-Notes live on their servers.
+**[Mem](https://mem.ai) / [Napkin](https://napkin.one) / [Reflect](https://reflect.app).**
+Same auto-linking, hosted, with mobile and chat. Notes live on their servers.
 
-**Khoj / RAG tools.** Question-answering over your notes. This optimizes
-browsing without a question (`t explore`); `t search` exists, but there is no
-answer synthesis.
+**[Khoj](https://khoj.dev) / RAG tools.** Question-answering over your notes.
+This optimizes browsing without a question (`t explore`); `t search` exists,
+but there is no answer synthesis.
 
-**GraphRAG.** Same extract/link/cluster pipeline, run as a batch over a fixed
-corpus for theme summaries. This is incremental and personal.
+**[GraphRAG](https://github.com/microsoft/graphrag).** Same extract/link/cluster
+pipeline, run as a batch over a fixed corpus for theme summaries. This is
+incremental and personal.
 
 Better fits: writing and editing, Obsidian or Logseq; Q&A over notes, Khoj or
-Notion AI; hosted with a mobile app, Mem or Napkin; theme summaries over a
-fixed corpus, GraphRAG.
+[Notion AI](https://www.notion.com/product/ai); hosted with a mobile app, Mem
+or Napkin; theme summaries over a fixed corpus, GraphRAG.
 
 ## Quick start
 
