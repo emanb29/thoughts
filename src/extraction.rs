@@ -577,6 +577,7 @@ mod extraction_tests {
             blob_json: None,
             original_name: None,
             tags: vec![],
+            generated_tags: vec![],
             provider: None,
             attempts: None,
             last_error: None,

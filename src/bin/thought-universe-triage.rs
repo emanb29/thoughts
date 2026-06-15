@@ -2853,6 +2853,7 @@ mod triage_logic_tests {
             blob_json: None,
             original_name: None,
             tags: Vec::new(),
+            generated_tags: Vec::new(),
             provider: None,
             attempts: None,
             last_error: None,

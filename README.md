@@ -99,11 +99,17 @@ t add tokio-rs/tokio#5234                      # GitHub issue / PR shorthand
 t add https://docs.google.com/document/d/...   # Google Doc
 t add --source file ./paper.pdf                # local file
 t add --source file ./paper.pdf --note "section 3 is the interesting bit"
+t add "idea worth tagging" -t rust -t idea     # tag it (repeatable)
+t add "comma form works too" -t rust,idea      # or comma-separated
 echo "from a pipe" | t add                     # stdin
 ```
 
 URL fetching is deferred to triage — `t add` just records the URL. File
 captures are stored immediately so the molecule is self-contained.
+
+Tags you set with `-t/--tag` are your own (trimmed and de-duplicated). They are
+stored separately from the tags the triage step later suggests, so manual and
+machine-generated tags stay distinguishable.
 
 ## Inspect — `t ls`
 

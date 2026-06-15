@@ -263,8 +263,16 @@ pub struct Molecule {
     pub blob_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_name: Option<String>,
+    /// Manually-curated tags (e.g. `t add -t rust`). Human-authored and
+    /// stable. Always serialized, even when empty, so the field is
+    /// discoverable in a captured molecule.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Machine-suggested tags (e.g. propagated up from atom extraction).
+    /// Kept separate from [`Molecule::tags`] purely to preserve provenance;
+    /// most consumers treat the two the same. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1284,6 +1292,7 @@ mod schema_tests {
             blob_json: None,
             original_name: None,
             tags: Vec::new(),
+            generated_tags: Vec::new(),
             provider: None,
             attempts: None,
             last_error: None,
@@ -1299,6 +1308,10 @@ mod schema_tests {
         assert!(!yaml.contains("origin:"), "origin omitted when None:\n{yaml}");
         assert!(!yaml.contains("attempts:"), "attempts omitted when None:\n{yaml}");
         assert!(yaml.contains("tags: []"), "empty tags always serialized:\n{yaml}");
+        assert!(
+            !yaml.contains("generated_tags:"),
+            "empty generated_tags omitted:\n{yaml}"
+        );
     }
 
     #[test]

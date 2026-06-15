@@ -38,6 +38,10 @@ enum Cmd {
         /// Optional commentary stored as the molecule body for url/file captures.
         #[arg(long)]
         note: Option<String>,
+        /// Tag the molecule. Repeatable (`-t a -t b`) and comma-separated
+        /// (`-t a,b`) both work; tags are trimmed and de-duplicated.
+        #[arg(long = "tag", short = 't', value_delimiter = ',')]
+        tag: Vec<String>,
     },
     /// List molecules in the thought universe, newest first.
     ///
@@ -172,12 +176,26 @@ fn join_target(words: Vec<String>) -> Option<String> {
     }
 }
 
+/// Clean up user-supplied tags: trim surrounding whitespace, drop empties,
+/// and de-duplicate while preserving first-seen order. Comparison is
+/// case-sensitive — tags are stored as the user wrote them. Pure.
+fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    tags.into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .filter(|t| seen.insert(t.clone()))
+        .collect()
+}
+
 fn add(
     target: Option<String>,
     source: Option<Source>,
     origin: Option<String>,
     note: Option<String>,
+    tags: Vec<String>,
 ) -> Result<()> {
+    let tags = normalize_tags(tags);
     let target = match target {
         Some(s) => s,
         None => read_stdin()?,
@@ -246,7 +264,8 @@ fn add(
         blob,
         blob_json: None,
         original_name,
-        tags: Vec::new(),
+        tags,
+        generated_tags: Vec::new(),
         provider: None,
         attempts: None,
         last_error: None,
@@ -722,7 +741,8 @@ fn main() -> Result<()> {
             source,
             origin,
             note,
-        } => add(join_target(target), source, origin, note),
+            tag,
+        } => add(join_target(target), source, origin, note, tag),
         Cmd::List { prefix } => list(prefix),
         Cmd::Doctor => doctor(),
         Cmd::AuthAll => auth_all(),
@@ -1102,6 +1122,35 @@ fn space_name(space: thoughts::embedding::EmbeddingSpace) -> &'static str {
     match space {
         EmbeddingSpace::Primary => "gemini (primary)",
         EmbeddingSpace::Secondary => "local (fallback)",
+    }
+}
+
+#[cfg(test)]
+mod tag_helper_tests {
+    use super::normalize_tags;
+
+    fn v(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn trims_and_drops_empties() {
+        assert_eq!(normalize_tags(v(&["  rust ", "", "  ", "idea"])), v(&["rust", "idea"]));
+    }
+
+    #[test]
+    fn dedups_preserving_first_seen_order() {
+        assert_eq!(normalize_tags(v(&["b", "a", "b", "a"])), v(&["b", "a"]));
+    }
+
+    #[test]
+    fn case_sensitive_distinct() {
+        assert_eq!(normalize_tags(v(&["Rust", "rust"])), v(&["Rust", "rust"]));
+    }
+
+    #[test]
+    fn empty_input_yields_empty() {
+        assert!(normalize_tags(Vec::new()).is_empty());
     }
 }
 
