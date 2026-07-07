@@ -1,5 +1,10 @@
 # thoughts
 
+> [!WARNING]
+> **Abandoned.** This project is no longer maintained. Its ideas have been
+> superseded by [gbrain](https://github.com/emanb29/gbrain), which is where
+> active development continues. Use that instead.
+
 A personal capture-and-build system for shower-thoughts, links, and files.
 Drop something in; an agent later figures out what it *is*, breaks it into
 its constituent ideas, and weaves it into a growing web of related thoughts.
