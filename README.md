@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > **Abandoned.** This project is no longer maintained. Its ideas have been
-> superseded by [gbrain](https://github.com/emanb29/gbrain), which is where
+> superseded by [gbrain](https://github.com/garrytan/gbrain), which is where
 > active development continues. Use that instead.
 
 A personal capture-and-build system for shower-thoughts, links, and files.
